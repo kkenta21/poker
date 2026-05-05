@@ -1,18 +1,26 @@
-import { useEffect, useMemo, useState } from 'react'
-import type { CSSProperties, FormEvent, ReactNode } from 'react'
-import { doc, getDoc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties, FormEvent, PointerEvent as ReactPointerEvent, ReactNode, TouchEvent as ReactTouchEvent } from 'react'
+import { doc, getDoc, onSnapshot, runTransaction, setDoc, serverTimestamp } from 'firebase/firestore'
 import { Hand } from 'pokersolver'
 import './App.css'
 import { db, firebaseEnabled } from './firebase'
 
+declare global {
+  interface Window {
+    webkitAudioContext?: typeof AudioContext
+  }
+}
+
 type RankColor =
   | 'white'
+  | 'blue'
+  | 'green'
+  | 'yellow'
+  | 'orange'
+  | 'red'
+  | 'purple'
   | 'gold'
   | 'silver'
-  | 'emerald'
-  | 'purple'
-  | 'green'
-  | 'red'
   | 'black'
 
 type User = {
@@ -22,9 +30,25 @@ type User = {
   avatar: string
   rank: RankColor
   chips: number
+  recoveryStars?: number
+  recoveryCheckpoint?: number
   friends: string[]
   incomingRequests: string[]
   outgoingRequests: string[]
+  isAdmin?: boolean
+}
+
+type AccessStatus = 'pending' | 'approved' | 'blocked'
+
+type AccessRequest = {
+  deviceId: string
+  name: string
+  status: AccessStatus
+  requestedAt: number
+  reviewedAt?: number
+  userAgent: string
+  platform: string
+  language: string
 }
 
 type CashSettings = {
@@ -51,10 +75,12 @@ type TournamentSettings = {
 type Room = {
   id: string
   hostId: string
-  mode: 'cash' | 'tournament'
+  mode: 'cash' | 'tournament' | 'test'
   status: 'waiting' | 'playing' | 'finished'
+  createdAt?: number
   endAfterHand?: boolean
   players: string[]
+  participantIds?: string[]
   settings: CashSettings | TournamentSettings
   game?: GameState
 }
@@ -73,12 +99,15 @@ type GamePlayer = {
   bet: number
   committed: number
   status: PlayerStatus
+  lastAction?: GameAction
 }
 
 type GameState = {
   handId: string
   handNumber: number
   startedAt: number
+  turnStartedAt: number
+  pendingAdvanceAt?: number
   completedAt?: number
   phase: GamePhase
   deck: string[]
@@ -89,6 +118,7 @@ type GameState = {
   bigBlindIndex: number
   currentTurnIndex: number
   currentBet: number
+  lastRaiseAmount: number
   level: number
   levelStartedAt: number
   smallBlind: number
@@ -99,12 +129,18 @@ type GameState = {
   handSummary: string
   log: string[]
   players: GamePlayer[]
+  payouts?: Record<string, number>
 }
 
 type Screen =
+  | 'accessRequest'
   | 'login'
   | 'register'
   | 'home'
+  | 'adminHome'
+  | 'adminUsers'
+  | 'adminGames'
+  | 'adminAccess'
   | 'create'
   | 'cash'
   | 'tournament'
@@ -115,28 +151,39 @@ type Screen =
   | 'game'
 
 const STORAGE_KEY = 'poker-app-state-v1'
+const DEVICE_ID_KEY = 'poker-device-id-v1'
 const FIRESTORE_STATE_PATH = ['pokerRooms', 'main'] as const
-const INITIAL_CHIPS = 30000
+const APP_VERSION = 'v0.7.2'
+const INITIAL_CHIPS = 50000
+const RANK_STEP_CHIPS = 100000
+const BLACK_KING_CHIPS = 900000
+const RECOVERY_CLEAR_CHIPS = 50000
+const TURN_SECONDS = 30
+const TURN_TIMEOUT_MS = TURN_SECONDS * 1000
+const TURN_TIMEOUT_GRACE_MS = 750
 const ranks: RankColor[] = [
   'white',
-  'gold',
-  'silver',
-  'emerald',
-  'purple',
+  'blue',
   'green',
+  'yellow',
+  'orange',
   'red',
+  'purple',
+  'silver',
+  'gold',
   'black',
 ]
-
 const rankLabels: Record<RankColor, string> = {
-  white: 'ホワイト',
-  gold: 'ゴールド',
-  silver: 'シルバー',
-  emerald: 'エメラルド',
-  purple: 'パープル',
-  green: 'グリーン',
-  red: 'レッド',
-  black: 'ブラック',
+  white: 'ホワイトビギナー',
+  blue: 'ブルールーキー',
+  green: 'グリーンベッター',
+  yellow: 'イエロードロー',
+  orange: 'オレンジレイザー',
+  red: 'レッドシャーク',
+  purple: 'パープルハイローラー',
+  silver: 'シルバーマスター',
+  gold: 'ゴールドロイヤル',
+  black: 'ブラックキング',
 }
 
 const defaultAvatar =
@@ -159,7 +206,7 @@ const demoUsers: User[] = [
     username: 'ren',
     passcodeHash: 'edee29f882543b956620b26d0ee0e7e950399b1c4222f5de05e06425b4c995e9',
     avatar: defaultAvatar,
-    rank: 'emerald',
+    rank: 'yellow',
     chips: 84500,
     friends: ['FRD-1001'],
     incomingRequests: [],
@@ -167,31 +214,76 @@ const demoUsers: User[] = [
   },
 ]
 
+const adminUser: User = {
+  id: 'ADMIN-0001',
+  username: '管理者',
+  passcodeHash: '312433c28349f63c4f387953ff337046e794bea0f9b9ebfcb08e90046ded9c76',
+  avatar: defaultAvatar,
+  rank: 'black',
+  chips: INITIAL_CHIPS,
+  friends: [],
+  incomingRequests: [],
+  outgoingRequests: [],
+  isAdmin: true,
+}
+
 type PersistedState = {
   users: User[]
   rooms: Room[]
+  accessRequests: AccessRequest[]
+  approvedDeviceIds: string[]
   currentUserId: string | null
 }
 
 type SharedState = {
   users: User[]
   rooms: Room[]
+  accessRequests?: AccessRequest[]
+  approvedDeviceIds?: string[]
 }
 
 type LegacyUser = User & {
   passcode?: string
 }
 
-const emptyCashSettings: CashSettings = {
+type NumericInputValue = number | ''
+
+type CashSettingsDraft = Omit<CashSettings, 'maxPlayers' | 'smallBlind' | 'bigBlind' | 'ante'> & {
+  maxPlayers: NumericInputValue
+  smallBlind: NumericInputValue
+  bigBlind: NumericInputValue
+  ante: NumericInputValue
+}
+
+type TournamentSettingsDraft = Omit<
+  TournamentSettings,
+  | 'maxPlayers'
+  | 'startingChips'
+  | 'initialSmallBlind'
+  | 'initialBigBlind'
+  | 'levelMultiplier'
+  | 'maxLevel'
+  | 'levelMinutes'
+> & {
+  maxPlayers: NumericInputValue
+  startingChips: NumericInputValue
+  initialSmallBlind: NumericInputValue
+  initialBigBlind: NumericInputValue
+  levelMultiplier: NumericInputValue
+  maxLevel: NumericInputValue
+  levelMinutes: NumericInputValue
+}
+
+const emptyCashSettings: CashSettingsDraft = {
   maxPlayers: 6,
   smallBlind: 100,
   bigBlind: 200,
-  ante: 0,
+  ante: '',
   roomName: '',
   roomPassword: '',
 }
 
-const emptyTournamentSettings: TournamentSettings = {
+const emptyTournamentSettings: TournamentSettingsDraft = {
   maxPlayers: 8,
   startingChips: 30000,
   initialSmallBlind: 100,
@@ -203,25 +295,91 @@ const emptyTournamentSettings: TournamentSettings = {
   roomPassword: '',
 }
 
+function getDeviceId() {
+  const existing = localStorage.getItem(DEVICE_ID_KEY)
+
+  if (existing) return existing
+
+  const deviceId = makeId('DEV')
+
+  localStorage.setItem(DEVICE_ID_KEY, deviceId)
+  return deviceId
+}
+
+function ensureAdminUser(users: User[]) {
+  const hasAdmin = users.some((user) => user.id === adminUser.id || user.username === adminUser.username)
+
+  return hasAdmin
+    ? users.map((user) =>
+        user.id === adminUser.id || user.username === adminUser.username
+          ? { ...adminUser, ...user, id: adminUser.id, username: adminUser.username, isAdmin: true }
+          : user,
+      )
+    : [...users, adminUser]
+}
+
+function normalizeState(state: Partial<PersistedState>, approveCurrentDevice = false): PersistedState {
+  const deviceId = getDeviceId()
+  const approvedDeviceIds = [...new Set([...(state.approvedDeviceIds ?? []), ...(approveCurrentDevice ? [deviceId] : [])])]
+  const rooms = (state.rooms ?? []).map((room) => ({
+    ...room,
+    createdAt: room.createdAt ?? room.game?.startedAt ?? Date.now(),
+    participantIds: [...new Set([...(room.participantIds ?? []), ...room.players])],
+  }))
+
+  return {
+    users: ensureAdminUser(state.users ?? demoUsers).map((user) => {
+      if (user.isAdmin) return user
+
+      const recoveryStars = Math.max(0, user.recoveryStars ?? 0)
+
+      return {
+        ...user,
+        rank: rankForChipBalance(user.chips),
+        recoveryStars,
+        recoveryCheckpoint: recoveryStars > 0 ? user.recoveryCheckpoint ?? INITIAL_CHIPS : undefined,
+      }
+    }),
+    rooms,
+    accessRequests: state.accessRequests ?? [],
+    approvedDeviceIds,
+    currentUserId: state.currentUserId ?? null,
+  }
+}
+
+function pruneRooms(rooms: Room[]) {
+  const sorted = [...rooms].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+  const activeRooms = sorted.filter((room) => room.status !== 'finished')
+  const finishedRooms = sorted.filter((room) => room.status === 'finished').slice(0, 20)
+
+  return [...activeRooms, ...finishedRooms]
+}
+
+function isDeviceApproved(state: PersistedState, deviceId = getDeviceId()) {
+  const request = state.accessRequests.find((entry) => entry.deviceId === deviceId)
+
+  return state.approvedDeviceIds.includes(deviceId) && request?.status !== 'blocked'
+}
+
 function loadState(): PersistedState {
   const saved = localStorage.getItem(STORAGE_KEY)
 
   if (!saved) {
-    return {
+    return normalizeState({
       users: demoUsers,
       rooms: [],
       currentUserId: null,
-    }
+    })
   }
 
   try {
-    return JSON.parse(saved) as PersistedState
+    return normalizeState(JSON.parse(saved) as Partial<PersistedState>, true)
   } catch {
-    return {
+    return normalizeState({
       users: demoUsers,
       rooms: [],
       currentUserId: null,
-    }
+    }, true)
   }
 }
 
@@ -234,8 +392,27 @@ function toSharedState(state: PersistedState): SharedState {
       return safeUser
     }),
     rooms: state.rooms,
+    accessRequests: state.accessRequests,
+    approvedDeviceIds: state.approvedDeviceIds,
   }
 }
+
+function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefined(item)) as T
+  }
+
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([, entryValue]) => entryValue !== undefined)
+        .map(([key, entryValue]) => [key, stripUndefined(entryValue)]),
+    ) as T
+  }
+
+  return value
+}
+
 
 function makeId(prefix: string) {
   return `${prefix}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
@@ -254,6 +431,38 @@ function money(amount: number) {
   return `$${amount.toLocaleString()}`
 }
 
+function rankForChipBalance(chips: number) {
+  if (chips < RANK_STEP_CHIPS) return 'white'
+
+  const cappedChips = Math.min(chips, BLACK_KING_CHIPS)
+  const rankIndex = Math.floor(cappedChips / RANK_STEP_CHIPS)
+
+  return ranks[Math.min(ranks.length - 1, rankIndex)] ?? 'white'
+}
+
+function blackKingStarCount(chips: number) {
+  return Math.max(0, Math.floor((chips - BLACK_KING_CHIPS) / RANK_STEP_CHIPS))
+}
+
+function formatDateTime(timestamp: number) {
+  return new Date(timestamp).toLocaleString('ja-JP', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+function initialScreenForState(state: PersistedState): Screen {
+  const currentUser = state.users.find((user) => user.id === state.currentUserId)
+
+  if (!isDeviceApproved(state)) return 'accessRequest'
+  if (currentUser?.isAdmin) return 'adminHome'
+  if (currentUser) return 'home'
+
+  return 'login'
+}
+
 function displayCard(card: string) {
   const rank = card.slice(0, -1)
   const suit = card.slice(-1)
@@ -268,21 +477,125 @@ function displayCard(card: string) {
 }
 
 function roleForSeat(game: GameState, seatIndex: number) {
-  if (seatIndex === game.dealerIndex) return 'BTN'
   if (seatIndex === game.smallBlindIndex) return 'SB'
   if (seatIndex === game.bigBlindIndex) return 'BB'
+  if (seatIndex === game.dealerIndex) return 'BTN'
 
   return ''
+}
+
+function roleClass(role: string) {
+  if (role === 'SB') return 'role-sb'
+  if (role === 'BB') return 'role-bb'
+  if (role === 'BTN') return 'role-btn'
+
+  return 'role-seat'
+}
+
+function translateHandRank(name: string) {
+  const map: Record<string, string> = {
+    'High Card': 'ハイカード',
+    'Pair': 'ワンペア',
+    'Two Pair': 'ツーペア',
+    'Three of a Kind': 'スリーカード',
+    'Straight': 'ストレート',
+    'Flush': 'フラッシュ',
+    'Full House': 'フルハウス',
+    'Four of a Kind': 'フォーカード',
+    'Straight Flush': 'ストレートフラッシュ',
+    'Royal Flush': 'ロイヤルフラッシュ',
+  }
+  return map[name] || name
+}
+
+function solveHandLabel(cards: string[]) {
+  if (cards.length < 5) return null
+
+  try {
+    return translateHandRank(Hand.solve(cards).name)
+  } catch {
+    return null
+  }
+}
+
+function solverCardId(card: { value?: string; suit?: string }) {
+  const value = card.value === '10' ? 'T' : card.value
+
+  return value && card.suit ? `${value}${card.suit}` : ''
+}
+
+function bestHandCardSet(cards: string[]) {
+  if (cards.length < 5) return new Set<string>()
+
+  try {
+    const solved = Hand.solve(cards) as Hand & {
+      cards?: Array<{ value?: string; suit?: string }>
+    }
+
+    return new Set(
+      (solved.cards ?? [])
+        .map(solverCardId)
+        .filter(Boolean),
+    )
+  } catch {
+    return new Set<string>()
+  }
+}
+
+type SoundKind = 'action' | 'allIn' | 'deal' | 'flop' | 'fold' | 'loss' | 'turn' | 'river' | 'win'
+
+let audioContext: AudioContext | null = null
+
+function playPokerSound(kind: SoundKind) {
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext
+
+  if (!AudioContextClass) return
+  audioContext ??= new AudioContextClass()
+
+  if (audioContext.state === 'suspended') {
+    audioContext.resume().catch(() => undefined)
+  }
+
+  const now = audioContext.currentTime
+  const patterns: Record<SoundKind, number[]> = {
+    action: [520],
+    allIn: [110, 82, 660, 880, 1320],
+    deal: [360, 460],
+    flop: [420, 500, 580],
+    fold: [300, 220],
+    loss: [260, 180, 130],
+    turn: [640],
+    river: [720],
+    win: [560, 700, 880],
+  }
+
+  patterns[kind].forEach((frequency, index) => {
+    const start = now + index * 0.07
+    const oscillator = audioContext!.createOscillator()
+    const gain = audioContext!.createGain()
+
+    oscillator.type = kind === 'allIn' ? 'sawtooth' : kind === 'win' ? 'triangle' : kind === 'loss' ? 'square' : 'sine'
+    oscillator.frequency.setValueAtTime(frequency, start)
+    gain.gain.setValueAtTime(0.0001, start)
+    gain.gain.exponentialRampToValueAtTime(kind === 'allIn' ? 0.12 : kind === 'win' ? 0.08 : 0.045, start + 0.01)
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + (kind === 'allIn' ? 0.2 : 0.12))
+    oscillator.connect(gain)
+    gain.connect(audioContext!.destination)
+    oscillator.start(start)
+    oscillator.stop(start + (kind === 'allIn' ? 0.22 : 0.14))
+  })
 }
 
 function ChipPile({
   amount,
   className = '',
   style,
+  hideAmount = false,
 }: {
   amount: number
   className?: string
   style?: CSSProperties
+  hideAmount?: boolean
 }) {
   const visibleChips = Math.min(8, Math.max(1, Math.ceil(amount / 1000)))
 
@@ -297,7 +610,7 @@ function ChipPile({
           key={index}
         />
       ))}
-      <span className="chip-amount">{money(amount)}</span>
+      {!hideAmount && <span className="chip-amount">{money(amount)}</span>}
     </span>
   )
 }
@@ -307,7 +620,7 @@ function cardClass(card: string) {
 }
 
 function getBlindConfig(room: Room, level = 1) {
-  if (room.mode === 'cash') {
+  if (room.mode === 'cash' || room.mode === 'test') {
     const settings = room.settings as CashSettings
 
     return {
@@ -347,34 +660,70 @@ function shuffleDeck(deck: string[]) {
   return shuffled
 }
 
-function nextSeatIndex(players: GamePlayer[], currentIndex: number) {
+function findNextSeatIndex(
+  players: GamePlayer[],
+  currentIndex: number,
+  canUseSeat: (player: GamePlayer) => boolean,
+) {
+  if (players.length === 0) return null
+
   for (let offset = 1; offset <= players.length; offset += 1) {
     const index = (currentIndex + offset) % players.length
     const player = players[index]
 
-    if (player.status === 'active' && player.stack > 0) return index
+    if (player && canUseSeat(player)) return index
   }
 
-  return currentIndex
+  return null
 }
 
 function nextPlayableSeatIndex(players: GamePlayer[], currentIndex: number) {
-  for (let offset = 1; offset <= players.length; offset += 1) {
-    const index = (currentIndex + offset) % players.length
-    const player = players[index]
-
-    if (player.stack > 0 && player.status !== 'out') return index
-  }
-
-  return currentIndex
+  return (
+    findNextSeatIndex(players, currentIndex, (player) => player.stack > 0 && player.status !== 'out') ??
+    currentIndex
+  )
 }
 
 function activeContenders(players: GamePlayer[]) {
   return players.filter((player) => player.status !== 'folded' && player.status !== 'out')
 }
 
+function canTakeTurn(player: GamePlayer) {
+  return player.status === 'active' && player.stack > 0
+}
+
 function canContinueBetting(players: GamePlayer[]) {
-  return players.some((player) => player.status === 'active' && player.stack > 0)
+  return players.filter(canTakeTurn).length >= 2
+}
+
+function needsAction(
+  player: GamePlayer,
+  currentBet: number,
+  actedPlayerIds: Set<string>,
+  canStillBetOrRaise: boolean,
+) {
+  if (!canTakeTurn(player)) return false
+
+  return player.bet < currentBet || (canStillBetOrRaise && !actedPlayerIds.has(player.userId))
+}
+
+function nextActionSeatIndex(game: GameState, currentIndex: number) {
+  const actedPlayerIds = new Set(game.actedPlayerIds)
+  const canStillBetOrRaise = canContinueBetting(game.players)
+
+  return findNextSeatIndex(game.players, currentIndex, (player) =>
+    needsAction(player, game.currentBet, actedPlayerIds, canStillBetOrRaise),
+  )
+}
+
+function firstActionSeatIndex(game: GameState) {
+  const startIndex = game.phase === 'preflop' ? game.bigBlindIndex : game.dealerIndex
+
+  return nextActionSeatIndex(game, startIndex)
+}
+
+function firstLiveSeatIndex(players: GamePlayer[], currentIndex: number) {
+  return findNextSeatIndex(players, currentIndex, (player) => player.status !== 'out' && player.status !== 'folded')
 }
 
 function createGameState(room: Room, users: User[], previousGame?: GameState) {
@@ -425,14 +774,12 @@ function createGameState(room: Room, users: User[], previousGame?: GameState) {
     playablePlayers.length === 2 ? dealerIndex : nextPlayableSeatIndex(players, dealerIndex)
   const bigBlindIndex = nextPlayableSeatIndex(players, smallBlindIndex)
 
-  const collect = (playerIndex: number, amount: number) => {
+  const payToPot = (playerIndex: number, amount: number) => {
     const player = players[playerIndex]
     if (!player || player.status === 'out') return
     const paid = Math.min(player.stack, amount)
 
     player.stack -= paid
-    player.bet += paid
-    player.committed += paid
     pot += paid
 
     if (player.stack === 0 && player.status === 'active') {
@@ -440,17 +787,38 @@ function createGameState(room: Room, users: User[], previousGame?: GameState) {
     }
   }
 
-  players.forEach((player, index) => {
-    if (ante > 0 && player.status !== 'out') collect(index, ante)
-  })
+  const postBlind = (playerIndex: number, amount: number) => {
+    const player = players[playerIndex]
+    if (!player || player.status === 'out') return
+    const paid = Math.min(player.stack, amount)
 
-  collect(smallBlindIndex, smallBlind)
-  collect(bigBlindIndex, bigBlind)
+    player.stack -= paid
+    player.bet += paid
+    player.committed += paid
+
+    if (player.stack === 0 && player.status === 'active') {
+      player.status = 'allIn'
+    }
+  }
+
+  if (ante > 0) {
+    payToPot(bigBlindIndex, ante)
+  }
+
+  postBlind(smallBlindIndex, smallBlind)
+  postBlind(bigBlindIndex, bigBlind)
+
+  const currentBet = Math.max(players[smallBlindIndex].bet, players[bigBlindIndex].bet)
+  const currentTurnIndex =
+    findNextSeatIndex(players, bigBlindIndex, (player) =>
+      needsAction(player, currentBet, new Set(), canContinueBetting(players)),
+    ) ?? nextPlayableSeatIndex(players, bigBlindIndex)
 
   return {
     handId: makeId('HAND'),
     handNumber: (previousGame?.handNumber ?? 0) + 1,
     startedAt: now,
+    turnStartedAt: now,
     phase: 'preflop' as const,
     deck,
     communityCards: [],
@@ -458,8 +826,9 @@ function createGameState(room: Room, users: User[], previousGame?: GameState) {
     dealerIndex,
     smallBlindIndex,
     bigBlindIndex,
-    currentTurnIndex: nextSeatIndex(players, bigBlindIndex),
-    currentBet: Math.max(players[smallBlindIndex].bet, players[bigBlindIndex].bet),
+    currentTurnIndex,
+    currentBet,
+    lastRaiseAmount: bigBlind,
     level,
     levelStartedAt,
     smallBlind,
@@ -476,18 +845,54 @@ function createGameState(room: Room, users: User[], previousGame?: GameState) {
 }
 
 function normalizeUserChips(user: User, nextChips: number) {
-  if (nextChips > 0) {
-    return { ...user, chips: nextChips }
+  const recoveryStars = Math.max(0, user.recoveryStars ?? 0)
+
+  if (nextChips <= 0) {
+    return {
+      ...user,
+      rank: rankForChipBalance(INITIAL_CHIPS),
+      chips: INITIAL_CHIPS,
+      recoveryStars: recoveryStars + 1,
+      recoveryCheckpoint: INITIAL_CHIPS,
+    }
   }
 
-  const currentRankIndex = ranks.indexOf(user.rank)
-  const nextRank = ranks[Math.max(0, currentRankIndex - 1)] ?? user.rank
+  let nextRecoveryStars = recoveryStars
+  let recoveryCheckpoint = user.recoveryCheckpoint ?? INITIAL_CHIPS
+
+  if (nextRecoveryStars > 0 && nextChips - recoveryCheckpoint >= RECOVERY_CLEAR_CHIPS) {
+    const clearedStars = Math.floor((nextChips - recoveryCheckpoint) / RECOVERY_CLEAR_CHIPS)
+
+    nextRecoveryStars = Math.max(0, nextRecoveryStars - clearedStars)
+    recoveryCheckpoint += clearedStars * RECOVERY_CLEAR_CHIPS
+  }
 
   return {
     ...user,
-    rank: nextRank,
-    chips: INITIAL_CHIPS,
+    chips: nextChips,
+    rank: rankForChipBalance(nextChips),
+    recoveryStars: nextRecoveryStars,
+    recoveryCheckpoint: nextRecoveryStars > 0 ? recoveryCheckpoint : undefined,
   }
+}
+
+function createTestUsers(currentUser: User) {
+  return Array.from({ length: 4 }, (_, index): User => {
+    const chips = INITIAL_CHIPS + (index + 1) * 15000
+
+    return {
+      id: `TEST-${currentUser.id}-${index + 1}`,
+      username: ['テストA', 'テストB', 'テストC', 'テストD'][index] ?? `テスト${index + 1}`,
+      passcodeHash: '',
+      avatar: defaultAvatar,
+      rank: rankForChipBalance(chips),
+      chips,
+      recoveryStars: 0,
+      friends: [],
+      incomingRequests: [],
+      outgoingRequests: [],
+    }
+  })
 }
 
 function settleCashGameUsers(users: User[], game: GameState) {
@@ -502,9 +907,34 @@ function settleCashGameUsers(users: User[], game: GameState) {
   })
 }
 
+function settleCashRoomAfterHand(room: Room, users: User[], game: GameState) {
+  const settledUsers = settleCashGameUsers(users, game)
+  const bustedPlayerIds = new Set(
+    game.players.filter((player) => player.stack <= 0).map((player) => player.userId),
+  )
+  const remainingPlayers = room.players.filter((userId) => !bustedPlayerIds.has(userId))
+  const hostId = remainingPlayers.includes(room.hostId) ? room.hostId : remainingPlayers[0] ?? room.hostId
+
+  return {
+    users: settledUsers,
+    room: {
+      ...room,
+      hostId,
+      players: remainingPlayers,
+    },
+  }
+}
+
 function nextHandPlayableCount(room: Room, users: User[]) {
   if (room.mode === 'tournament' && room.game) {
-    return room.game.players.filter((player) => player.stack > 0).length
+    const settings = room.settings as TournamentSettings
+
+    return room.players.filter((userId) => {
+      const gamePlayer = room.game?.players.find((player) => player.userId === userId)
+      const user = users.find((candidate) => candidate.id === userId)
+
+      return gamePlayer ? gamePlayer.stack > 0 : Boolean(user) && settings.startingChips > 0
+    }).length
   }
 
   return room.players.filter((userId) => {
@@ -531,19 +961,23 @@ function revealCards(game: GameState, count: number) {
 }
 
 function finishWithSingleWinner(game: GameState) {
-  const winner = activeContenders(game.players)[0]
+  const collectedGame = collectStreetBets(game)
+  const winner = activeContenders(collectedGame.players)[0]
 
   if (!winner) return game
 
-  const players = game.players.map((player) =>
-    player.userId === winner.userId ? { ...player, stack: player.stack + game.pot } : player,
+  const players = collectedGame.players.map((player) =>
+    player.userId === winner.userId ? { ...player, stack: player.stack + collectedGame.pot } : player,
   )
 
+  const payouts: Record<string, number> = { [winner.userId]: collectedGame.pot }
+
   return {
-    ...game,
+    ...collectedGame,
     phase: 'complete' as const,
     completedAt: Date.now(),
     pot: 0,
+    payouts,
     players,
     winnerIds: [winner.userId],
     handSummary: '他のプレイヤーが全員フォールド',
@@ -551,12 +985,12 @@ function finishWithSingleWinner(game: GameState) {
   }
 }
 
-function buildSidePots(players: GamePlayer[]) {
+function buildSidePots(players: GamePlayer[], deadPot = 0) {
   const levels = [...new Set(players.map((player) => player.committed ?? 0).filter((amount) => amount > 0))]
     .sort((first, second) => first - second)
   let previousLevel = 0
 
-  return levels
+  const sidePots = levels
     .map((level) => {
       const contributors = players.filter((player) => (player.committed ?? 0) >= level)
       const amount = (level - previousLevel) * contributors.length
@@ -572,6 +1006,22 @@ function buildSidePots(players: GamePlayer[]) {
       }
     })
     .filter((pot) => pot.amount > 0 && pot.eligiblePlayerIds.length > 0)
+
+  if (deadPot > 0) {
+    const eligiblePlayerIds = activeContenders(players).map((player) => player.userId)
+
+    if (sidePots[0]) {
+      sidePots[0] = {
+        ...sidePots[0],
+        amount: sidePots[0].amount + deadPot,
+        eligiblePlayerIds: [...new Set([...sidePots[0].eligiblePlayerIds, ...eligiblePlayerIds])],
+      }
+    } else if (eligiblePlayerIds.length > 0) {
+      sidePots.push({ amount: deadPot, eligiblePlayerIds })
+    }
+  }
+
+  return sidePots
 }
 
 function showdown(game: GameState) {
@@ -580,9 +1030,14 @@ function showdown(game: GameState) {
     userId: player.userId,
     hand: Hand.solve([...player.holeCards, ...game.communityCards]),
   }))
-  const sidePots = buildSidePots(game.players)
+  const committedTotal = game.players.reduce((total, player) => total + Math.max(0, player.committed ?? 0), 0)
+  const deadPot = Math.max(0, game.pot - committedTotal)
+  const sidePots = buildSidePots(game.players, deadPot)
   const payouts = new Map<string, number>()
-  const allWinnerIds = new Set<string>()
+  const overallWinnerHands = Hand.winners(solved.map((entry) => entry.hand))
+  const overallWinnerIds = solved
+    .filter((entry) => overallWinnerHands.includes(entry.hand))
+    .map((entry) => entry.userId)
   const descriptions: string[] = []
 
   sidePots.forEach((sidePot) => {
@@ -595,8 +1050,8 @@ function showdown(game: GameState) {
     let remainder = sidePot.amount - share * winnerIds.length
 
     winnerIds.forEach((winnerId) => {
-      payouts.set(winnerId, (payouts.get(winnerId) ?? 0) + share + (remainder > 0 ? 1 : 0))
-      allWinnerIds.add(winnerId)
+      const payout = share + (remainder > 0 ? 1 : 0)
+      payouts.set(winnerId, (payouts.get(winnerId) ?? 0) + payout)
       remainder = Math.max(0, remainder - 1)
     })
 
@@ -613,32 +1068,47 @@ function showdown(game: GameState) {
     phase: 'complete' as const,
     completedAt: Date.now(),
     pot: 0,
+    payouts: Object.fromEntries(payouts),
     players,
-    winnerIds: [...allWinnerIds],
+    winnerIds: overallWinnerIds,
     handSummary: summary,
     log: [...game.log, `ショーダウン: ${summary}`, `サイドポット ${sidePots.length}件を精算しました。`],
   }
 }
 
-function advanceStreet(game: GameState) {
-  const players = game.players.map((player) => ({
-    ...player,
-    bet: 0,
-    committed: player.committed ?? player.bet ?? 0,
-  }))
-  let nextGame: GameState = {
+function collectStreetBets(game: GameState) {
+  const streetTotal = game.players.reduce((total, player) => total + Math.max(0, player.bet), 0)
+
+  return {
     ...game,
-    players,
-    currentBet: 0,
-    actedPlayerIds: [],
+    pot: game.pot + streetTotal,
+    players: game.players.map((player) => {
+      const { lastAction: _lastAction, ...rest } = player
+
+      void _lastAction
+
+      return {
+        ...rest,
+        bet: 0,
+        committed: player.committed ?? player.bet ?? 0,
+        ...(player.status === 'folded' ? { lastAction: 'fold' as const } : {}),
+      }
+    }),
   }
+}
 
-  if (!canContinueBetting(players)) {
-    while (nextGame.communityCards.length < 5) {
-      nextGame = revealCards(nextGame, 1)
-    }
+function advanceStreet(game: GameState) {
+  const { pendingAdvanceAt: _pendingAdvanceAt, ...readyGame } = game
 
-    return showdown({ ...nextGame, phase: 'showdown' })
+  void _pendingAdvanceAt
+
+  const collectedGame = collectStreetBets(readyGame)
+  let nextGame: GameState = {
+    ...collectedGame,
+    currentBet: 0,
+    lastRaiseAmount: collectedGame.bigBlind,
+    actedPlayerIds: [],
+    turnStartedAt: Date.now(),
   }
 
   if (game.phase === 'preflop') {
@@ -651,23 +1121,125 @@ function advanceStreet(game: GameState) {
     return showdown({ ...nextGame, phase: 'showdown' })
   }
 
+  const currentTurnIndex =
+    firstActionSeatIndex(nextGame) ??
+    firstLiveSeatIndex(nextGame.players, nextGame.dealerIndex) ??
+    nextGame.currentTurnIndex
+
   return {
     ...nextGame,
-    currentTurnIndex: nextSeatIndex(nextGame.players, nextGame.dealerIndex),
+    currentTurnIndex,
+    turnStartedAt: Date.now(),
     log: [...nextGame.log, `${phaseLabel(nextGame.phase)}へ進行しました。`],
+  }
+}
+
+function prepareStreetAdvance(game: GameState) {
+  return {
+    ...game,
+    pendingAdvanceAt: Date.now() + 1000,
   }
 }
 
 function isBettingRoundComplete(game: GameState) {
   const contenders = activeContenders(game.players)
-  const activePlayers = contenders.filter((player) => player.status === 'active')
+  const actedPlayerIds = new Set(game.actedPlayerIds)
+  const canStillBetOrRaise = canContinueBetting(game.players)
 
   if (contenders.length <= 1) return true
-  if (activePlayers.length === 0) return true
 
-  return activePlayers.every(
-    (player) => player.bet === game.currentBet && game.actedPlayerIds.includes(player.userId),
+  return !game.players.some((player) =>
+    needsAction(player, game.currentBet, actedPlayerIds, canStillBetOrRaise),
   )
+}
+
+function shouldAutoRunout(game: GameState) {
+  if (game.phase === 'complete' || game.pendingAdvanceAt) return false
+  if (activeContenders(game.players).length <= 1) return false
+  if (canContinueBetting(game.players)) return false
+
+  return isBettingRoundComplete(game)
+}
+
+function shouldRevealRunoutHands(game: GameState) {
+  const isReadyForRunout =
+    Boolean(game.pendingAdvanceAt) ||
+    isBettingRoundComplete(game)
+
+  return (
+    game.phase !== 'complete' &&
+    activeContenders(game.players).length > 1 &&
+    !canContinueBetting(game.players) &&
+    isReadyForRunout
+  )
+}
+
+function isCurrentTurnActionable(game: GameState) {
+  const actingPlayer = game.players[game.currentTurnIndex]
+
+  if (!actingPlayer) return false
+
+  return needsAction(
+    actingPlayer,
+    game.currentBet,
+    new Set(game.actedPlayerIds),
+    canContinueBetting(game.players),
+  )
+}
+
+function repairTurnCursor(game: GameState) {
+  if (game.phase === 'complete' || game.pendingAdvanceAt) {
+    return game
+  }
+
+  if (isBettingRoundComplete(game)) return prepareStreetAdvance(game)
+
+  if (isCurrentTurnActionable(game)) return game
+
+  const currentTurnIndex = nextActionSeatIndex(game, game.currentTurnIndex)
+
+  if (currentTurnIndex === null || currentTurnIndex === game.currentTurnIndex) return game
+
+  return {
+    ...game,
+    currentTurnIndex,
+    turnStartedAt: Date.now(),
+  }
+}
+
+function settleUpdatedRoom(room: Room, users: User[], game: GameState) {
+  let nextUsers = users
+  let nextRoom: Room = { ...room, game }
+
+  if (room.mode === 'cash' && game.phase === 'complete') {
+    const settled = settleCashRoomAfterHand(nextRoom, users, game)
+
+    nextUsers = settled.users
+    nextRoom = settled.room
+  }
+
+  return { users: nextUsers, room: nextRoom }
+}
+
+function updateRoomGame(
+  state: PersistedState,
+  roomId: string,
+  updater: (room: Room, game: GameState) => GameState,
+) {
+  const room = state.rooms.find((candidate) => candidate.id === roomId)
+
+  if (!room?.game) return null
+
+  const updatedGame = repairTurnCursor(updater(room, room.game))
+
+  if (updatedGame === room.game) return null
+
+  const settled = settleUpdatedRoom(room, state.users, updatedGame)
+  const rooms = state.rooms.map((candidate) =>
+    candidate.id === room.id ? settled.room : candidate,
+  )
+
+  return { ...state, users: settled.users, rooms }
 }
 
 function phaseLabel(phase: GamePhase) {
@@ -684,7 +1256,7 @@ function phaseLabel(phase: GamePhase) {
 }
 
 function applyGameAction(game: GameState, userId: string, action: GameAction, raiseTo?: number) {
-  if (game.phase === 'complete') return game
+  if (game.phase === 'complete' || game.pendingAdvanceAt) return game
 
   const actingPlayer = game.players[game.currentTurnIndex]
 
@@ -698,6 +1270,7 @@ function applyGameAction(game: GameState, userId: string, action: GameAction, ra
   }))
   const player = players[game.currentTurnIndex]
   let currentBet = game.currentBet
+  let lastRaiseAmount = game.lastRaiseAmount ?? game.bigBlind
   let actedPlayerIds = [...new Set([...game.actedPlayerIds, userId])]
   let logEntry = ''
 
@@ -713,42 +1286,59 @@ function applyGameAction(game: GameState, userId: string, action: GameAction, ra
     return paid
   }
 
+  const updateBettingLead = (previousBet: number) => {
+    if (player.bet <= previousBet) return
+
+    const raiseAmount = player.bet - previousBet
+    currentBet = player.bet
+
+    if (raiseAmount >= lastRaiseAmount) {
+      lastRaiseAmount = raiseAmount
+      actedPlayerIds = [userId]
+    }
+  }
+
   if (action === 'fold') {
     player.status = 'folded'
+    player.lastAction = 'fold'
     logEntry = 'フォールド'
   } else if (action === 'check') {
     if (player.bet !== currentBet) return game
+    player.lastAction = 'check'
     logEntry = 'チェック'
   } else if (action === 'call') {
     const paid = pay(currentBet - player.bet)
+    player.lastAction = 'call'
     logEntry = `${money(paid)} コール`
   } else if (action === 'raise') {
-    const minimumRaiseTo = currentBet + game.bigBlind
-    const targetBet = Math.max(raiseTo ?? minimumRaiseTo, minimumRaiseTo)
+    const previousBet = currentBet
+    const minimumRaiseTo = currentBet + lastRaiseAmount
+    const maxBet = player.bet + player.stack
+    const targetBet = Math.min(maxBet, Math.max(raiseTo ?? minimumRaiseTo, minimumRaiseTo))
+
+    if (targetBet <= currentBet) return game
+
     pay(targetBet - player.bet)
-    currentBet = Math.max(currentBet, player.bet)
-    actedPlayerIds = [userId]
-    logEntry = `${money(player.bet)} までレイズ`
+    updateBettingLead(previousBet)
+    player.lastAction = player.status === 'allIn' ? 'allIn' : 'raise'
+    logEntry =
+      player.status === 'allIn'
+        ? `${money(player.bet)} までオールイン`
+        : `${money(player.bet)} までレイズ`
   } else if (action === 'allIn') {
+    const previousBet = currentBet
     const paid = pay(player.stack)
 
-    if (player.bet > currentBet) {
-      currentBet = player.bet
-      actedPlayerIds = [userId]
-    }
-
+    updateBettingLead(previousBet)
+    player.lastAction = 'allIn'
     logEntry = `${money(paid)} オールイン`
   }
 
   const nextGame = {
     ...game,
     players,
-    pot: game.pot + players.reduce((total, nextPlayer, index) => {
-      const previous = game.players[index]
-
-      return total + Math.max(0, nextPlayer.bet - previous.bet)
-    }, 0),
     currentBet,
+    lastRaiseAmount,
     actedPlayerIds,
     log: [...game.log, logEntry],
   }
@@ -758,18 +1348,164 @@ function applyGameAction(game: GameState, userId: string, action: GameAction, ra
   }
 
   if (isBettingRoundComplete(nextGame)) {
-    return advanceStreet(nextGame)
+    return prepareStreetAdvance(nextGame)
+  }
+
+  const currentTurnIndex = nextActionSeatIndex(nextGame, game.currentTurnIndex)
+
+  if (currentTurnIndex === null) {
+    return prepareStreetAdvance(nextGame)
   }
 
   return {
     ...nextGame,
-    currentTurnIndex: nextSeatIndex(nextGame.players, game.currentTurnIndex),
+    currentTurnIndex,
+    turnStartedAt: Date.now(),
   }
+}
+
+type ArcSliderProps = {
+  min: number
+  max: number
+  step: number
+  value: number
+  multiplierOptions: { label: string; value: number }[]
+  onChange: (value: number) => void
+  onEnd?: () => void
+  onMultiplier: (multiplier: number) => void
+  disabled: boolean
+}
+
+function ArcSlider({
+  min,
+  max,
+  step,
+  value,
+  multiplierOptions,
+  onChange,
+  onEnd,
+  onMultiplier,
+  disabled,
+}: ArcSliderProps) {
+  const svgRef = useRef<SVGSVGElement>(null)
+  const [isDragging, setIsDragging] = useState(false)
+
+  const handlePointer = (e: ReactPointerEvent<SVGElement> | ReactTouchEvent<SVGElement>) => {
+    if (disabled || !svgRef.current) return
+    const rect = svgRef.current.getBoundingClientRect()
+    const cx = 100
+    const cy = 100
+
+    const touch = 'touches' in e && e.touches.length > 0 ? e.touches[0] : null
+    const clientX = 'clientX' in e ? e.clientX : touch?.clientX ?? null
+    const clientY = 'clientY' in e ? e.clientY : touch?.clientY ?? null
+
+    if (clientX === null || clientY === null) return
+
+    const viewX = ((clientX - rect.left) / rect.width) * 140 - 20
+    const viewY = ((clientY - rect.top) / rect.height) * 140 - 20
+    const dx = viewX - cx
+    const dy = viewY - cy
+
+    let angle = Math.atan2(dy, dx)
+    if (angle > 0) {
+      if (dx < 0) angle = -Math.PI
+      else angle = -Math.PI / 2
+    } else {
+      angle = Math.max(-Math.PI, Math.min(-Math.PI / 2, angle))
+    }
+
+    const progress = (angle - (-Math.PI)) / (Math.PI / 2)
+
+    let nextValue = min + progress * (max - min)
+    if (step) {
+      nextValue = Math.round(nextValue / step) * step
+    }
+    onChange(Math.max(min, Math.min(max, nextValue)))
+  }
+
+  const progress = max > min ? Math.max(0, Math.min(1, (value - min) / (max - min))) : 0
+  const angle = -Math.PI + progress * (Math.PI / 2)
+  const thumbX = 100 + 80 * Math.cos(angle)
+  const thumbY = 100 + 80 * Math.sin(angle)
+
+  return (
+    <svg
+      ref={svgRef}
+      viewBox="-20 -20 140 140"
+      className={`arc-slider ${disabled ? 'disabled' : ''}`}
+      onPointerMove={(e) => {
+        if (isDragging && e.buttons > 0) handlePointer(e)
+      }}
+      onPointerUp={(e) => {
+        setIsDragging(false)
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId)
+        }
+        onEnd?.()
+      }}
+      onTouchMove={(e) => {
+        if (isDragging) handlePointer(e)
+      }}
+      onTouchEnd={() => {
+        setIsDragging(false)
+        onEnd?.()
+      }}
+      style={{ touchAction: 'none', width: '100%', height: '100%', overflow: 'visible' }}
+    >
+      <path d="M 20 100 A 80 80 0 0 1 100 20" fill="none" stroke="rgba(255,255,255,0.2)" strokeWidth="12" strokeLinecap="round" />
+      <path d="M 20 100 A 80 80 0 0 1 100 20" fill="none" stroke="#76e2c7" strokeWidth="12" strokeLinecap="round" strokeDasharray="125.66" strokeDashoffset={125.66 * (1 - progress)} />
+
+      {multiplierOptions.map((option, i) => {
+         const p = (i + 1) / (multiplierOptions.length + 1)
+         const a = -Math.PI + p * (Math.PI / 2)
+         const bx = 100 + 104 * Math.cos(a)
+         const by = 100 + 104 * Math.sin(a)
+         return (
+           <g
+             key={option.label}
+             className="arc-multiplier-btn"
+             onPointerDown={(e) => {
+               e.stopPropagation()
+             }}
+             onPointerUp={(e) => {
+               e.stopPropagation()
+             }}
+             onClick={(e) => {
+               e.stopPropagation()
+               if (!disabled) onMultiplier(option.value)
+             }}
+             style={{ cursor: 'pointer', pointerEvents: 'auto' }}
+           >
+             <circle cx={bx} cy={by} r="15" fill="rgba(8, 12, 18, 0.94)" stroke="rgba(255,255,255,0.26)" strokeWidth="1.5" />
+             <text x={bx} y={by} dy="3.5" fontSize="9.5" textAnchor="middle" fill="#fff" fontWeight="bold" style={{ pointerEvents: 'none' }}>{option.label}</text>
+           </g>
+         )
+      })}
+
+      <circle cx="20" cy="100" r="18" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.18)" strokeWidth="1.5" />
+      <text x="20" y="119" fontSize="8" textAnchor="middle" fill="rgba(255,255,255,0.72)" fontWeight="bold">NO</text>
+      <circle
+        cx={thumbX}
+        cy={thumbY}
+        r="12"
+        fill="#fff"
+        filter="drop-shadow(0 2px 4px rgba(0,0,0,0.5))"
+        onPointerDown={(e) => {
+          if (disabled) return
+          setIsDragging(true)
+          e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId)
+          handlePointer(e)
+        }}
+        style={{ cursor: disabled ? 'default' : 'grab', pointerEvents: 'auto' }}
+      />
+    </svg>
+  )
 }
 
 function App() {
   const [state, setState] = useState<PersistedState>(() => loadState())
-  const [screen, setScreen] = useState<Screen>(state.currentUserId ? 'home' : 'login')
+  const [screen, setScreen] = useState<Screen>(() => initialScreenForState(loadState()))
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null)
   const [message, setMessage] = useState('')
   const [syncStatus, setSyncStatus] = useState(
@@ -778,6 +1514,9 @@ function App() {
 
   const currentUser = state.users.find((user) => user.id === state.currentUserId) ?? null
   const activeRoom = state.rooms.find((room) => room.id === activeRoomId) ?? null
+  const activeRoomPlayerKey = activeRoom?.players.join('|') ?? ''
+  const currentDeviceId = getDeviceId()
+  const currentAccessRequest = state.accessRequests.find((entry) => entry.deviceId === currentDeviceId)
 
   useEffect(() => {
     if (!db) return
@@ -789,7 +1528,7 @@ function App() {
         if (!snapshot.exists()) {
           const initial = loadState()
           return setDoc(stateRef, {
-            ...toSharedState(initial),
+            ...stripUndefined(toSharedState(initial)),
             updatedAt: serverTimestamp(),
           })
         }
@@ -807,11 +1546,13 @@ function App() {
 
         const data = snapshot.data() as SharedState
         setState((current) => {
-          const next = {
+          const next = normalizeState({
             ...current,
             users: data.users ?? [],
             rooms: data.rooms ?? [],
-          }
+            accessRequests: data.accessRequests ?? current.accessRequests,
+            approvedDeviceIds: data.approvedDeviceIds ?? current.approvedDeviceIds,
+          })
 
           localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
           return next
@@ -830,13 +1571,19 @@ function App() {
     }
   }, [activeRoom?.status, screen])
 
+  useEffect(() => {
+    if (screen === 'accessRequest' && isDeviceApproved(state)) {
+      queueMicrotask(() => setScreen(state.currentUserId ? initialScreenForState(state) : 'login'))
+    }
+  }, [screen, state])
+
   const persist = (next: PersistedState) => {
     setState(next)
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
 
     if (db) {
       setDoc(doc(db, ...FIRESTORE_STATE_PATH), {
-        ...toSharedState(next),
+        ...stripUndefined(toSharedState({ ...next, rooms: pruneRooms(next.rooms) })),
         updatedAt: serverTimestamp(),
       }).catch(() => {
         setSyncStatus('オンライン同期に保存できません')
@@ -844,11 +1591,75 @@ function App() {
     }
   }
 
+  const commitLocalState = (next: PersistedState) => {
+    setState(next)
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+  }
+
+  const commitSyncedMutation = (mutate: (latest: PersistedState) => PersistedState | null) => {
+    if (!db) {
+      setState((current) => {
+        const next = mutate(current)
+
+        if (!next) return current
+
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+        return next
+      })
+      return
+    }
+
+    const stateRef = doc(db, ...FIRESTORE_STATE_PATH)
+
+    runTransaction(db, async (transaction) => {
+      const snapshot = await transaction.get(stateRef)
+      const data = snapshot.exists() ? (snapshot.data() as SharedState) : toSharedState(state)
+      const latest = normalizeState({
+        ...state,
+        users: data.users ?? [],
+        rooms: data.rooms ?? [],
+        accessRequests: data.accessRequests ?? state.accessRequests,
+        approvedDeviceIds: data.approvedDeviceIds ?? state.approvedDeviceIds,
+      })
+      const next = mutate(latest)
+
+      if (!next) return null
+
+      transaction.set(stateRef, {
+        ...stripUndefined(toSharedState({ ...next, rooms: pruneRooms(next.rooms) })),
+        updatedAt: serverTimestamp(),
+      })
+
+      return next
+    })
+      .then((next) => {
+        if (next) commitLocalState(next)
+      })
+      .catch(() => {
+        setSyncStatus('オンライン同期に保存できません')
+      })
+  }
+
+  useEffect(() => {
+    if (screen !== 'accessRequest' && !isDeviceApproved(state)) {
+      queueMicrotask(() => {
+        persist({ ...state, currentUserId: null })
+        setActiveRoomId(null)
+        setScreen('accessRequest')
+      })
+    }
+    // Access revocation is driven by synced state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, state.accessRequests, state.approvedDeviceIds])
+
   const goBack = () => {
     setMessage('')
     const nextByScreen: Partial<Record<Screen, Screen>> = {
       register: 'login',
       create: 'home',
+      adminUsers: 'adminHome',
+      adminGames: 'adminHome',
+      adminAccess: 'adminHome',
       cash: 'create',
       tournament: 'create',
       join: 'home',
@@ -885,7 +1696,7 @@ function App() {
 
     persist({ ...state, users, currentUserId: user.id })
     setMessage('')
-    setScreen('home')
+    setScreen(user.isAdmin ? 'adminHome' : 'home')
   }
 
   const register = async (event: FormEvent<HTMLFormElement>) => {
@@ -914,8 +1725,9 @@ function App() {
       username,
       passcodeHash: await hashPasscode(passcode),
       avatar,
-      rank: 'silver',
+      rank: rankForChipBalance(INITIAL_CHIPS),
       chips: INITIAL_CHIPS,
+      recoveryStars: 0,
       friends: [],
       incomingRequests: [],
       outgoingRequests: [],
@@ -930,7 +1742,88 @@ function App() {
     persist({ ...state, currentUserId: null })
     setActiveRoomId(null)
     setMessage('')
-    setScreen('login')
+    setScreen(isDeviceApproved(state) ? 'login' : 'accessRequest')
+  }
+
+  const requestAccess = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const name = String(form.get('name') ?? '').trim()
+
+    if (!name) {
+      setMessage('名前を入力してください。')
+      return
+    }
+
+    const request: AccessRequest = {
+      deviceId: currentDeviceId,
+      name,
+      status: 'pending',
+      requestedAt: Date.now(),
+      userAgent: navigator.userAgent,
+      platform: navigator.platform,
+      language: navigator.language,
+    }
+    const accessRequests = [
+      ...state.accessRequests.filter((entry) => entry.deviceId !== currentDeviceId),
+      request,
+    ]
+
+    persist({
+      ...state,
+      accessRequests,
+      approvedDeviceIds: state.approvedDeviceIds.filter((deviceId) => deviceId !== currentDeviceId),
+      currentUserId: null,
+    })
+    setMessage('アクセス申請を送信しました。管理者の承認をお待ちください。')
+  }
+
+  const approveAccess = (deviceId: string) => {
+    const accessRequests = state.accessRequests.map((entry) =>
+      entry.deviceId === deviceId ? { ...entry, status: 'approved' as const, reviewedAt: Date.now() } : entry,
+    )
+
+    persist({
+      ...state,
+      accessRequests,
+      approvedDeviceIds: [...new Set([...state.approvedDeviceIds, deviceId])],
+    })
+  }
+
+  const blockAccess = (deviceId: string) => {
+    const accessRequests = state.accessRequests.map((entry) =>
+      entry.deviceId === deviceId ? { ...entry, status: 'blocked' as const, reviewedAt: Date.now() } : entry,
+    )
+
+    persist({
+      ...state,
+      accessRequests,
+      approvedDeviceIds: state.approvedDeviceIds.filter((approvedId) => approvedId !== deviceId),
+      currentUserId: deviceId === currentDeviceId ? null : state.currentUserId,
+    })
+
+    if (deviceId === currentDeviceId) setScreen('accessRequest')
+  }
+
+  const deleteUserAccount = (userId: string) => {
+    if (userId === adminUser.id) return
+
+    persist({
+      ...state,
+      users: state.users.filter((user) => user.id !== userId),
+      rooms: state.rooms.map((room) => ({
+        ...room,
+        players: room.players.filter((playerId) => playerId !== userId),
+      })),
+      currentUserId: state.currentUserId === userId ? null : state.currentUserId,
+    })
+  }
+
+  const deleteRoom = (roomId: string) => {
+    persist({
+      ...state,
+      rooms: state.rooms.filter((room) => room.id !== roomId),
+    })
   }
 
   const createRoom = (mode: Room['mode'], settings: CashSettings | TournamentSettings) => {
@@ -941,7 +1834,9 @@ function App() {
       hostId: currentUser.id,
       mode,
       status: 'waiting',
+      createdAt: Date.now(),
       players: [currentUser.id],
+      participantIds: [currentUser.id],
       settings,
     }
 
@@ -955,13 +1850,57 @@ function App() {
     if (!currentUser) return
 
     const form = new FormData(event.currentTarget)
+    const mode = String(form.get('mode') ?? '')
+
+    if (mode === 'test') {
+      const testUsers = createTestUsers(currentUser)
+      const nextUsers = [
+        ...state.users.filter((user) => !user.id.startsWith(`TEST-${currentUser.id}-`)),
+        ...testUsers,
+      ]
+      const testPlayers = [currentUser.id, ...testUsers.map((user) => user.id)]
+      const settings: CashSettings = {
+        maxPlayers: 5,
+        smallBlind: 100,
+        bigBlind: 200,
+        ante: 0,
+        roomName: 'テストゲーム',
+        roomPassword: '',
+      }
+      const room: Room = {
+        id: makeId('TEST'),
+        hostId: currentUser.id,
+        mode: 'test',
+        status: 'playing',
+        createdAt: Date.now(),
+        players: testPlayers,
+        participantIds: testPlayers,
+        settings,
+      }
+      const startedRoom = { ...room, game: createGameState(room, nextUsers) }
+
+      persist({
+        ...state,
+        users: nextUsers,
+        rooms: [
+          ...state.rooms.filter((candidate) => !(candidate.mode === 'test' && candidate.hostId === currentUser.id)),
+          startedRoom,
+        ],
+      })
+      setActiveRoomId(startedRoom.id)
+      setMessage('')
+      setScreen('game')
+      return
+    }
+
     const roomName = String(form.get('roomName') ?? '').trim()
     const roomPassword = String(form.get('roomPassword') ?? '')
     const room = state.rooms.find(
       (candidate) =>
+        candidate.mode === mode &&
         candidate.settings.roomName === roomName &&
         candidate.settings.roomPassword === roomPassword &&
-        candidate.status === 'waiting',
+        (candidate.status === 'waiting' || candidate.status === 'playing'),
     )
 
     if (!room) {
@@ -971,7 +1910,7 @@ function App() {
 
     if (room.players.includes(currentUser.id)) {
       setActiveRoomId(room.id)
-      setScreen('lobby')
+      setScreen(room.status === 'playing' ? 'game' : 'lobby')
       return
     }
 
@@ -982,14 +1921,18 @@ function App() {
 
     const rooms = state.rooms.map((candidate) =>
       candidate.id === room.id
-        ? { ...candidate, players: [...candidate.players, currentUser.id] }
+        ? {
+            ...candidate,
+            players: [...candidate.players, currentUser.id],
+            participantIds: [...new Set([...(candidate.participantIds ?? candidate.players), currentUser.id])],
+          }
         : candidate,
     )
 
     persist({ ...state, rooms })
     setActiveRoomId(room.id)
     setMessage('')
-    setScreen('lobby')
+    setScreen(room.status === 'playing' ? 'game' : 'lobby')
   }
 
   const startGame = () => {
@@ -1001,7 +1944,12 @@ function App() {
 
     const rooms = state.rooms.map((room) =>
       room.id === activeRoom.id
-        ? { ...room, status: 'playing' as const, game: createGameState(room, state.users) }
+        ? {
+            ...room,
+            status: 'playing' as const,
+            participantIds: [...new Set([...(room.participantIds ?? []), ...room.players])],
+            game: createGameState(room, state.users),
+          }
         : room,
     )
 
@@ -1010,33 +1958,37 @@ function App() {
   }
 
   const handleGameAction = (action: GameAction, raiseTo?: number) => {
-    if (!activeRoom?.game || !currentUser) return
+    if (!activeRoomId || !currentUser) return
 
-    const updatedGame = applyGameAction(activeRoom.game, currentUser.id, action, raiseTo)
-    const rooms = state.rooms.map((room) =>
-      room.id === activeRoom.id ? { ...room, game: updatedGame } : room,
+    const actorId = currentUser.id
+    const roomId = activeRoomId
+
+    commitSyncedMutation((latest) =>
+      updateRoomGame(latest, roomId, (_room, game) =>
+        applyGameAction(game, actorId, action, raiseTo),
+      )
     )
-    const users =
-      activeRoom.mode === 'cash' && updatedGame.phase === 'complete'
-        ? settleCashGameUsers(state.users, updatedGame)
-        : state.users
-
-    persist({ ...state, users, rooms })
   }
 
   const startNextHand = () => {
     if (!activeRoom?.game || !currentUser || activeRoom.hostId !== currentUser.id) return
     if (activeRoom.game.phase !== 'complete') return
 
-    const users =
-      activeRoom.mode === 'cash' ? settleCashGameUsers(state.users, activeRoom.game) : state.users
+    let users = state.users
+    let readyRoom = activeRoom
+
+    if (activeRoom.mode === 'cash') {
+      const settled = settleCashRoomAfterHand(activeRoom, state.users, activeRoom.game)
+      users = settled.users
+      readyRoom = settled.room
+    }
 
     if (activeRoom.endAfterHand) {
       finishActiveRoom(users)
       return
     }
 
-    if (nextHandPlayableCount(activeRoom, users) < 2) {
+    if (nextHandPlayableCount(readyRoom, users) < 2) {
       if (activeRoom.mode === 'tournament') {
         const rooms = state.rooms.map((room) =>
           room.id === activeRoom.id ? { ...room, status: 'finished' as const } : room,
@@ -1047,15 +1999,20 @@ function App() {
         return
       }
 
-      setMessage('次のハンドを開始できるプレイヤーが2人未満です。')
+      const rooms = state.rooms.map((room) =>
+        room.id === activeRoom.id ? { ...readyRoom, status: 'finished' as const } : room,
+      )
+
+      persist({ ...state, users, rooms })
+      setMessage('')
       return
     }
 
     const rooms = state.rooms.map((room) =>
       room.id === activeRoom.id
         ? {
-            ...room,
-            game: createGameState(room, users, activeRoom.game),
+            ...readyRoom,
+            game: createGameState(readyRoom, users, activeRoom.game),
           }
         : room,
     )
@@ -1136,12 +2093,204 @@ function App() {
       }
 
       startNextHand()
-    }, 1000)
+    }, 4500)
 
     return () => window.clearTimeout(timeoutId)
     // The host-only timeout intentionally follows the latest synced room snapshot.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRoom?.endAfterHand, activeRoom?.game?.handId, activeRoom?.game?.phase, activeRoom?.status, currentUser?.id])
+  }, [
+    activeRoom?.endAfterHand,
+    activeRoom?.game?.handId,
+    activeRoom?.game?.phase,
+    activeRoom?.hostId,
+    activeRoom?.status,
+    activeRoomPlayerKey,
+    currentUser?.id,
+  ])
+
+  useEffect(() => {
+    if (
+      !activeRoom?.game ||
+      !activeRoom.game.pendingAdvanceAt ||
+      !currentUser ||
+      activeRoom.hostId !== currentUser.id ||
+      activeRoom.status !== 'playing' ||
+      activeRoom.game.phase === 'complete'
+    ) {
+      return
+    }
+
+    const delay = Math.max(0, activeRoom.game.pendingAdvanceAt - Date.now())
+    const timeoutId = window.setTimeout(() => {
+      const roomId = activeRoom.id
+      const expectedHandId = activeRoom.game!.handId
+      const expectedPendingAdvanceAt = activeRoom.game!.pendingAdvanceAt
+
+      commitSyncedMutation((latest) =>
+        updateRoomGame(latest, roomId, (room, latestGame) => {
+          if (
+            room.status !== 'playing' ||
+            latestGame.phase === 'complete' ||
+            latestGame.handId !== expectedHandId ||
+            latestGame.pendingAdvanceAt !== expectedPendingAdvanceAt
+          ) {
+            return latestGame
+          }
+
+          return advanceStreet(latestGame)
+        }),
+      )
+    }, delay)
+
+    return () => window.clearTimeout(timeoutId)
+    // The host advances the next street after the synced one-second action hold.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeRoom?.game?.handId,
+    activeRoom?.game?.pendingAdvanceAt,
+    activeRoom?.game?.phase,
+    activeRoom?.hostId,
+    activeRoom?.status,
+    currentUser?.id,
+  ])
+
+  useEffect(() => {
+    if (
+      !activeRoom?.game ||
+      !currentUser ||
+      activeRoom.hostId !== currentUser.id ||
+      activeRoom.status !== 'playing' ||
+      activeRoom.game.pendingAdvanceAt ||
+      activeRoom.game.phase === 'complete' ||
+      shouldAutoRunout(activeRoom.game)
+    ) {
+      return
+    }
+
+    const game = activeRoom.game
+    const repairedGame = repairTurnCursor(game)
+
+    if (repairedGame !== game) {
+      const roomId = activeRoom.id
+      const repairTimeoutId = window.setTimeout(() => {
+        commitSyncedMutation((latest) =>
+          updateRoomGame(latest, roomId, (_room, latestGame) => repairTurnCursor(latestGame)),
+        )
+      }, 0)
+
+      return () => window.clearTimeout(repairTimeoutId)
+    }
+
+    const actingPlayer = game.players[game.currentTurnIndex]
+
+    if (!actingPlayer || actingPlayer.status !== 'active') return
+
+    const delay =
+      activeRoom.mode === 'test' && actingPlayer.userId !== currentUser.id
+        ? 900
+        : Math.max(0, game.turnStartedAt + TURN_TIMEOUT_MS + TURN_TIMEOUT_GRACE_MS - Date.now())
+    const timeoutId = window.setTimeout(() => {
+      const roomId = activeRoom.id
+      const expectedHandId = game.handId
+      const expectedTurnStartedAt = game.turnStartedAt
+      const expectedActorId = actingPlayer.userId
+
+      commitSyncedMutation((latest) =>
+        updateRoomGame(latest, roomId, (room, latestGame) => {
+          const latestActingPlayer = latestGame.players[latestGame.currentTurnIndex]
+
+          if (
+            room.status !== 'playing' ||
+            latestGame.phase === 'complete' ||
+            latestGame.pendingAdvanceAt ||
+            latestGame.handId !== expectedHandId ||
+            latestGame.turnStartedAt !== expectedTurnStartedAt ||
+            latestActingPlayer?.userId !== expectedActorId ||
+            latestActingPlayer.status !== 'active'
+          ) {
+            return latestGame
+          }
+
+          const roundAlreadyComplete = isBettingRoundComplete(latestGame) || shouldAutoRunout(latestGame)
+
+          return roundAlreadyComplete
+            ? prepareStreetAdvance(latestGame)
+            : applyGameAction(
+                latestGame,
+                latestActingPlayer.userId,
+                latestGame.currentBet - latestActingPlayer.bet <= 0 ? 'check' : 'fold',
+              )
+        }),
+      )
+    }, delay)
+
+    return () => window.clearTimeout(timeoutId)
+    // The host timeout transaction always re-reads the latest shared room before acting.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeRoom?.game?.currentTurnIndex,
+    activeRoom?.game,
+    activeRoom?.game?.handId,
+    activeRoom?.game?.pendingAdvanceAt,
+    activeRoom?.game?.phase,
+    activeRoom?.game?.turnStartedAt,
+    activeRoom?.hostId,
+    activeRoom?.id,
+    activeRoom?.mode,
+    activeRoom?.status,
+    currentUser,
+    currentUser?.id,
+  ])
+
+  useEffect(() => {
+    if (
+      !activeRoom?.game ||
+      !currentUser ||
+      activeRoom.hostId !== currentUser.id ||
+      activeRoom.status !== 'playing' ||
+      activeRoom.game.pendingAdvanceAt ||
+      activeRoom.game.phase === 'complete' ||
+      !shouldAutoRunout(activeRoom.game)
+    ) {
+      return
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      const roomId = activeRoom.id
+      const expectedHandId = activeRoom.game!.handId
+      const expectedPhase = activeRoom.game!.phase
+      const expectedCommunityCount = activeRoom.game!.communityCards.length
+
+      commitSyncedMutation((latest) =>
+        updateRoomGame(latest, roomId, (room, latestGame) => {
+          if (
+            room.status !== 'playing' ||
+            latestGame.phase !== expectedPhase ||
+            latestGame.phase === 'complete' ||
+            latestGame.pendingAdvanceAt ||
+            latestGame.handId !== expectedHandId ||
+            latestGame.communityCards.length !== expectedCommunityCount ||
+            !shouldAutoRunout(latestGame)
+          ) {
+            return latestGame
+          }
+
+          return advanceStreet(latestGame)
+        }),
+      )
+    }, 3000)
+
+    return () => window.clearTimeout(timeoutId)
+    // The host progresses all-in runouts from the latest synced game snapshot.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeRoom?.game?.communityCards.length,
+    activeRoom?.game?.handId,
+    activeRoom?.game?.phase,
+    activeRoom?.hostId,
+    activeRoom?.status,
+    currentUser?.id,
+  ])
 
   const sendFriendRequest = (targetId: string) => {
     if (!currentUser || currentUser.id === targetId) return
@@ -1211,8 +2360,16 @@ function App() {
 
   return (
     <main className={`app-shell ${screen === 'game' ? 'game-app' : ''}`}>
-      {screen !== 'login' && screen !== 'register' && screen !== 'game' && (
+      {screen !== 'accessRequest' && screen !== 'login' && screen !== 'register' && screen !== 'game' && (
         <TopBar user={currentUser} syncStatus={syncStatus} onBack={goBack} onLogout={logout} />
+      )}
+
+      {screen === 'accessRequest' && (
+        <AccessRequestScreen
+          request={currentAccessRequest}
+          message={message}
+          onSubmit={requestAccess}
+        />
       )}
 
       {screen === 'login' && (
@@ -1244,9 +2401,35 @@ function App() {
       {screen === 'home' && currentUser && (
         <HomeScreen
           user={currentUser}
+          users={state.users}
           onCreate={() => setScreen('create')}
           onJoin={() => setScreen('join')}
           onFriends={() => setScreen('friends')}
+        />
+      )}
+
+      {screen === 'adminHome' && currentUser?.isAdmin && (
+        <AdminHomeScreen
+          onUsers={() => setScreen('adminUsers')}
+          onGames={() => setScreen('adminGames')}
+          onAccess={() => setScreen('adminAccess')}
+        />
+      )}
+
+      {screen === 'adminUsers' && currentUser?.isAdmin && (
+        <AdminUsersScreen users={state.users} onDelete={deleteUserAccount} />
+      )}
+
+      {screen === 'adminGames' && currentUser?.isAdmin && (
+        <AdminGamesScreen rooms={state.rooms} users={state.users} onDelete={deleteRoom} />
+      )}
+
+      {screen === 'adminAccess' && currentUser?.isAdmin && (
+        <AdminAccessScreen
+          requests={state.accessRequests}
+          approvedDeviceIds={state.approvedDeviceIds}
+          onApprove={approveAccess}
+          onBlock={blockAccess}
         />
       )}
 
@@ -1423,7 +2606,7 @@ function RegisterPanel({
       <form className="panel auth-panel" onSubmit={onSubmit}>
         <p className="eyebrow">new player</p>
         <h1>新規登録</h1>
-        <p className="lead">初期ランクはシルバー、所持チップは {money(INITIAL_CHIPS)} です。</p>
+        <p className="lead">初期ランクはホワイトビギナー、所持チップは {money(INITIAL_CHIPS)} です。</p>
         <label>
           ユーザーネーム
           <input name="username" autoComplete="username" required />
@@ -1482,29 +2665,237 @@ function TopBar({
   )
 }
 
+function AccessRequestScreen({
+  request,
+  message,
+  onSubmit,
+}: {
+  request?: AccessRequest
+  message: string
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void
+}) {
+  const statusText =
+    request?.status === 'approved'
+      ? '承認済みです。ログイン画面へ移動します。'
+      : request?.status === 'pending'
+        ? '申請中です。管理者の承認をお待ちください。'
+        : request?.status === 'blocked'
+          ? 'この端末はアクセス不可です。再申請できます。'
+          : 'この端末はまだ承認されていません。'
+
+  return (
+    <section className="auth-layout">
+      <div className="table-visual compact" aria-hidden="true">
+        <div className="felt">
+          <span className="chip-stack chip-a"></span>
+          <span className="chip-stack chip-b"></span>
+        </div>
+      </div>
+      <form className="panel auth-panel" onSubmit={onSubmit}>
+        <p className="eyebrow">access request</p>
+        <h1>管理者へアクセス申請</h1>
+        <p className="lead">{statusText}</p>
+        <label>
+          申請者名
+          <input name="name" defaultValue={request?.name ?? ''} autoComplete="name" required />
+        </label>
+        <p className="device-note">端末ID: {getDeviceId()}</p>
+        {message && <p className="message">{message}</p>}
+        <button type="submit" className="primary-button">
+          申請
+        </button>
+      </form>
+    </section>
+  )
+}
+
+function AdminHomeScreen({
+  onUsers,
+  onGames,
+  onAccess,
+}: {
+  onUsers: () => void
+  onGames: () => void
+  onAccess: () => void
+}) {
+  return (
+    <section className="screen home-screen">
+      <div className="section-heading">
+        <p className="eyebrow">admin</p>
+        <h1>管理者ホーム</h1>
+        <p className="lead">ユーザ、ゲーム、アクセス申請を管理できます。</p>
+      </div>
+      <div className="action-grid admin-grid">
+        <button type="button" className="nav-card" onClick={onUsers}>
+          <span>U</span>
+          <strong>ユーザ管理</strong>
+          <small>登録済みユーザを確認・削除</small>
+        </button>
+        <button type="button" className="nav-card" onClick={onGames}>
+          <span>G</span>
+          <strong>ゲーム管理</strong>
+          <small>作成済みゲームを確認・削除</small>
+        </button>
+        <button type="button" className="nav-card" onClick={onAccess}>
+          <span>A</span>
+          <strong>アクセス管理</strong>
+          <small>端末申請を承認・停止</small>
+        </button>
+      </div>
+    </section>
+  )
+}
+
+function AdminUsersScreen({ users, onDelete }: { users: User[]; onDelete: (userId: string) => void }) {
+  return (
+    <section className="screen narrow-screen">
+      <div className="section-heading">
+        <p className="eyebrow">users</p>
+        <h1>ユーザ管理</h1>
+      </div>
+      <div className="list-table admin-table">
+        {users.map((user) => (
+          <div className="table-row admin-row" key={user.id}>
+            <Avatar user={user} size="small" />
+            <strong>{user.username}</strong>
+            <span>{user.isAdmin ? '管理者' : `${rankLabels[user.rank]} ${money(user.chips)}`}</span>
+            <button type="button" className="danger-button" disabled={user.isAdmin} onClick={() => onDelete(user.id)}>
+              削除
+            </button>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+function AdminGamesScreen({
+  rooms,
+  users,
+  onDelete,
+}: {
+  rooms: Room[]
+  users: User[]
+  onDelete: (roomId: string) => void
+}) {
+  const [statusFilter, setStatusFilter] = useState<'all' | Room['status']>('all')
+  const filteredRooms = rooms.filter((room) => statusFilter === 'all' || room.status === statusFilter)
+
+  return (
+    <section className="screen narrow-screen">
+      <div className="section-heading">
+        <p className="eyebrow">games</p>
+        <h1>ゲーム管理</h1>
+        <p className="lead">終了済みゲームの履歴は直近20件まで自動保持します。</p>
+      </div>
+      <div className="admin-filter-row">
+        <button type="button" className={statusFilter === 'all' ? 'primary-button' : 'ghost-button'} onClick={() => setStatusFilter('all')}>すべて</button>
+        <button type="button" className={statusFilter === 'waiting' ? 'primary-button' : 'ghost-button'} onClick={() => setStatusFilter('waiting')}>待機中</button>
+        <button type="button" className={statusFilter === 'playing' ? 'primary-button' : 'ghost-button'} onClick={() => setStatusFilter('playing')}>プレイ中</button>
+        <button type="button" className={statusFilter === 'finished' ? 'primary-button' : 'ghost-button'} onClick={() => setStatusFilter('finished')}>終了済み</button>
+      </div>
+      <div className="list-table admin-table">
+        {filteredRooms.length === 0 && <p className="empty-text">表示できるゲームはありません。</p>}
+        {filteredRooms.map((room) => {
+          const host = users.find((user) => user.id === room.hostId)
+          const participantNames = (room.participantIds ?? room.players)
+            .map((userId) => users.find((user) => user.id === userId)?.username ?? userId)
+            .join('、')
+
+          return (
+            <div className="table-row admin-row admin-game-row" key={room.id}>
+              <strong>{room.settings.roomName}</strong>
+              <span>{room.mode === 'cash' ? 'キャッシュ' : 'トーナメント'} · {room.status}</span>
+              <span>作成 {room.createdAt ? formatDateTime(room.createdAt) : '不明'}</span>
+              <span>人数 {room.players.length}/{room.settings.maxPlayers}</span>
+              <span>ホスト {host?.username ?? '不明'}</span>
+              <span className="device-detail">参加者 {participantNames || 'なし'}</span>
+              <button type="button" className="danger-button" onClick={() => onDelete(room.id)}>
+                削除
+              </button>
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+function AdminAccessScreen({
+  requests,
+  approvedDeviceIds,
+  onApprove,
+  onBlock,
+}: {
+  requests: AccessRequest[]
+  approvedDeviceIds: string[]
+  onApprove: (deviceId: string) => void
+  onBlock: (deviceId: string) => void
+}) {
+  const sortedRequests = [...requests].sort((a, b) => b.requestedAt - a.requestedAt)
+
+  return (
+    <section className="screen narrow-screen">
+      <div className="section-heading">
+        <p className="eyebrow">access</p>
+        <h1>アクセス管理</h1>
+        <p className="lead">承認済み端末 {approvedDeviceIds.length} 件</p>
+      </div>
+      <div className="list-table admin-table access-table">
+        {sortedRequests.length === 0 && <p className="empty-text">アクセス申請はまだありません。</p>}
+        {sortedRequests.map((request) => (
+          <div className="table-row admin-row access-row" key={request.deviceId}>
+            <strong>{request.name}</strong>
+            <span>{request.status} · {formatDateTime(request.requestedAt)}</span>
+            <span>{request.platform || 'unknown'} · {request.language}</span>
+            <span className="device-detail">{request.deviceId}</span>
+            <span className="device-detail">{request.userAgent}</span>
+            <button type="button" className="primary-button" disabled={request.status === 'approved'} onClick={() => onApprove(request.deviceId)}>
+              承認
+            </button>
+            <button type="button" className="danger-button" onClick={() => onBlock(request.deviceId)}>
+              削除
+            </button>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
 function HomeScreen({
   user,
+  users,
   onCreate,
   onJoin,
   onFriends,
 }: {
   user: User
+  users: User[]
   onCreate: () => void
   onJoin: () => void
   onFriends: () => void
 }) {
+  const [showRanks, setShowRanks] = useState(false)
+  const visibleUsers = users.filter((candidate) => candidate.id === user.id || user.friends.includes(candidate.id))
+
   return (
     <section className="screen home-screen">
       <div className="hero-band">
         <Avatar user={user} size="large" />
-        <div>
+        <div className="home-profile-copy">
           <p className="eyebrow">home</p>
           <h1>{user.username}</h1>
           <p className="lead">
             {rankLabels[user.rank]}ランク · 所持チップ {money(user.chips)}
           </p>
+          <p className="version-label">{APP_VERSION}</p>
         </div>
+        <button type="button" className="primary-button rank-table-button" onClick={() => setShowRanks(true)}>
+          ランク表
+        </button>
       </div>
+      {showRanks && <RankTableModal users={visibleUsers} onClose={() => setShowRanks(false)} />}
       <div className="action-grid">
         <button type="button" className="nav-card" onClick={onCreate}>
           <span>♠</span>
@@ -1523,6 +2914,45 @@ function HomeScreen({
         </button>
       </div>
     </section>
+  )
+}
+
+function RankTableModal({
+  users,
+  onClose,
+}: {
+  users: User[]
+  onClose: () => void
+}) {
+  return (
+    <div className="rank-modal-overlay">
+      <div className="rank-modal-panel">
+        <div className="rank-modal-heading">
+          <h1>ランク表</h1>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="閉じる">
+            ×
+          </button>
+        </div>
+        <div className="rank-list">
+          {[...ranks].reverse().map((rank) => (
+            <div className="rank-row" key={rank}>
+              <span className={`rank-swatch rank-${rank}`}></span>
+              <strong>{rankLabels[rank]}</strong>
+              <div className="rank-users">
+                {users
+                  .filter((candidate) => candidate.rank === rank)
+                  .map((candidate) => (
+                    <span className="rank-user-chip" key={candidate.id}>
+                      <Avatar user={candidate} size="small" />
+                      {candidate.username}
+                    </span>
+                  ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -1555,14 +2985,36 @@ function ChoiceScreen({
 }
 
 function CashCreateScreen({ onCreate }: { onCreate: (settings: CashSettings) => void }) {
-  const [settings, setSettings] = useState<CashSettings>(emptyCashSettings)
+  const [settings, setSettings] = useState(emptyCashSettings)
+  const isValidNumber = (value: NumericInputValue, min: number) => value !== '' && value >= min
+  const canCreate =
+    isValidNumber(settings.maxPlayers, 2) &&
+    isValidNumber(settings.smallBlind, 1) &&
+    isValidNumber(settings.bigBlind, 1) &&
+    isValidNumber(settings.ante, 0) &&
+    settings.roomName.trim() !== '' &&
+    settings.roomPassword !== ''
 
   return (
-    <CreateForm title="キャッシュゲーム作成" onSubmit={() => onCreate(settings)}>
+    <CreateForm
+      title="キャッシュゲーム作成"
+      onSubmit={() =>
+        canCreate &&
+        onCreate({
+          maxPlayers: Number(settings.maxPlayers),
+          smallBlind: Number(settings.smallBlind),
+          bigBlind: Number(settings.bigBlind),
+          ante: Number(settings.ante),
+          roomName: settings.roomName,
+          roomPassword: settings.roomPassword,
+        })
+      }
+      disabled={!canCreate}
+    >
       <NumberInput label="最大参加人数" value={settings.maxPlayers} onChange={(maxPlayers) => setSettings({ ...settings, maxPlayers })} min={2} />
       <NumberInput label="SB ($)" value={settings.smallBlind} onChange={(smallBlind) => setSettings({ ...settings, smallBlind })} min={1} />
       <NumberInput label="BB ($)" value={settings.bigBlind} onChange={(bigBlind) => setSettings({ ...settings, bigBlind })} min={1} />
-      <NumberInput label="Ante ($)" value={settings.ante} onChange={(ante) => setSettings({ ...settings, ante })} min={0} />
+      <AnteInput value={settings.ante} onChange={(ante) => setSettings({ ...settings, ante })} />
       <TextInput label="部屋名" value={settings.roomName} onChange={(roomName) => setSettings({ ...settings, roomName })} />
       <TextInput label="部屋パスワード" value={settings.roomPassword} onChange={(roomPassword) => setSettings({ ...settings, roomPassword })} />
     </CreateForm>
@@ -1574,10 +3026,38 @@ function TournamentCreateScreen({
 }: {
   onCreate: (settings: TournamentSettings) => void
 }) {
-  const [settings, setSettings] = useState<TournamentSettings>(emptyTournamentSettings)
+  const [settings, setSettings] = useState<TournamentSettingsDraft>(emptyTournamentSettings)
+  const isValidNumber = (value: NumericInputValue, min: number) => value !== '' && value >= min
+  const canCreate =
+    isValidNumber(settings.maxPlayers, 2) &&
+    isValidNumber(settings.startingChips, 1000) &&
+    isValidNumber(settings.initialSmallBlind, 1) &&
+    isValidNumber(settings.initialBigBlind, 1) &&
+    isValidNumber(settings.levelMultiplier, 1) &&
+    isValidNumber(settings.maxLevel, 1) &&
+    isValidNumber(settings.levelMinutes, 1) &&
+    settings.roomName.trim() !== '' &&
+    settings.roomPassword !== ''
 
   return (
-    <CreateForm title="トーナメント作成" onSubmit={() => onCreate(settings)}>
+    <CreateForm
+      title="トーナメント作成"
+      onSubmit={() =>
+        canCreate &&
+        onCreate({
+          maxPlayers: Number(settings.maxPlayers),
+          startingChips: Number(settings.startingChips),
+          initialSmallBlind: Number(settings.initialSmallBlind),
+          initialBigBlind: Number(settings.initialBigBlind),
+          levelMultiplier: Number(settings.levelMultiplier),
+          maxLevel: Number(settings.maxLevel),
+          levelMinutes: Number(settings.levelMinutes),
+          roomName: settings.roomName,
+          roomPassword: settings.roomPassword,
+        })
+      }
+      disabled={!canCreate}
+    >
       <NumberInput label="最大参加人数" value={settings.maxPlayers} onChange={(maxPlayers) => setSettings({ ...settings, maxPlayers })} min={2} />
       <NumberInput label="所持チップ額 ($)" value={settings.startingChips} onChange={(startingChips) => setSettings({ ...settings, startingChips })} min={1000} />
       <NumberInput label="初期SB ($)" value={settings.initialSmallBlind} onChange={(initialSmallBlind) => setSettings({ ...settings, initialSmallBlind })} min={1} />
@@ -1595,10 +3075,12 @@ function CreateForm({
   title,
   children,
   onSubmit,
+  disabled,
 }: {
   title: string
   children: ReactNode
   onSubmit: () => void
+  disabled?: boolean
 }) {
   return (
     <section className="screen">
@@ -1614,7 +3096,7 @@ function CreateForm({
           <h1>{title}</h1>
         </div>
         <div className="form-grid">{children}</div>
-        <button type="submit" className="primary-button">
+        <button type="submit" className="primary-button" disabled={disabled}>
           作成
         </button>
       </form>
@@ -1630,8 +3112,8 @@ function NumberInput({
   step = 1,
 }: {
   label: string
-  value: number
-  onChange: (value: number) => void
+  value: NumericInputValue
+  onChange: (value: NumericInputValue) => void
   min: number
   step?: number
 }) {
@@ -1643,8 +3125,32 @@ function NumberInput({
         value={value}
         min={min}
         step={step}
-        onChange={(event) => onChange(Number(event.target.value))}
+        onChange={(event) => onChange(event.target.value === '' ? '' : Number(event.target.value))}
         required
+        style={{ fontSize: '16px' }}
+      />
+    </label>
+  )
+}
+
+function AnteInput({
+  value,
+  onChange,
+}: {
+  value: NumericInputValue
+  onChange: (value: NumericInputValue) => void
+}) {
+  return (
+    <label>
+      Ante ($)
+      <input
+        type="number"
+        value={value}
+        min={0}
+        placeholder="例: 100"
+        onChange={(event) => onChange(event.target.value === '' ? '' : Number(event.target.value))}
+        required
+        style={{ fontSize: '16px' }}
       />
     </label>
   )
@@ -1681,6 +3187,13 @@ function JoinScreen({
           <p className="eyebrow">join</p>
           <h1>ゲーム参加</h1>
         </div>
+        <label>
+          ゲーム形式
+          <select name="mode" defaultValue="cash" required>
+            <option value="cash">キャッシュゲーム</option>
+            <option value="tournament">トーナメント</option>
+          </select>
+        </label>
         <label>
           部屋名
           <input name="roomName" required />
@@ -1900,7 +3413,18 @@ function GameScreen({
 }) {
   const [raiseAmount, setRaiseAmount] = useState(0)
   const [showInfo, setShowInfo] = useState(false)
+  const [showMatchRanks, setShowMatchRanks] = useState(false)
+  const [showFoldConfirm, setShowFoldConfirm] = useState(false)
   const [now, setNow] = useState(() => Date.now())
+
+  void isHost
+
+  // スマホキーボード表示時のスクロール防止
+  useEffect(() => {
+    const preventScroll = () => { window.scrollTo(0, 0) }
+    window.addEventListener('scroll', preventScroll, { passive: false })
+    return () => window.removeEventListener('scroll', preventScroll)
+  }, [])
   const players = room.players
     .map((id) => users.find((user) => user.id === id))
     .filter((user): user is User => Boolean(user))
@@ -1908,16 +3432,25 @@ function GameScreen({
   const actingPlayer = game?.players[game.currentTurnIndex] ?? null
   const currentGamePlayer = game?.players.find((player) => player.userId === currentUser.id)
   const currentPlayerIndex = game?.players.findIndex((player) => player.userId === currentUser.id) ?? -1
+  const isAllInLocked = game ? shouldAutoRunout(game) : false
   const isMyTurn =
     Boolean(game) &&
     game?.phase !== 'complete' &&
+    !game?.pendingAdvanceAt &&
+    !isAllInLocked &&
     actingPlayer?.userId === currentUser.id &&
     currentGamePlayer?.status === 'active'
   const callAmount = currentGamePlayer && game ? Math.max(0, game.currentBet - currentGamePlayer.bet) : 0
   const minimumRaiseTo =
-    currentGamePlayer && game ? Math.min(currentGamePlayer.bet + currentGamePlayer.stack, game.currentBet + game.bigBlind) : 0
+    currentGamePlayer && game
+      ? Math.min(
+          currentGamePlayer.bet + currentGamePlayer.stack,
+          game.currentBet + (game.lastRaiseAmount ?? game.bigBlind),
+        )
+      : 0
   const minimumRaiseAmount = currentGamePlayer ? Math.max(0, minimumRaiseTo - currentGamePlayer.bet) : 0
   const maxRaiseAmount = Math.max(0, currentGamePlayer?.stack ?? 0)
+
   const normalizedRaiseAmount = Math.min(raiseAmount, maxRaiseAmount)
   const canRaise =
     isMyTurn &&
@@ -1925,6 +3458,8 @@ function GameScreen({
     (normalizedRaiseAmount >= minimumRaiseAmount || normalizedRaiseAmount === maxRaiseAmount)
   const championId = tournamentChampionId(room)
   const championName = championId ? users.find((user) => user.id === championId)?.username : null
+  const cashWinnerId = room.mode === 'cash' && room.status === 'finished' && room.players.length === 1 ? room.players[0] : null
+  const cashWinnerName = cashWinnerId ? users.find((user) => user.id === cashWinnerId)?.username : null
   const ranking = [...(game?.players ?? [])]
     .map((gamePlayer) => ({
       gamePlayer,
@@ -1934,7 +3469,14 @@ function GameScreen({
     .sort((first, second) => second.gamePlayer.stack - first.gamePlayer.stack)
   const opponentSeats = game?.players
     .map((gamePlayer, originalIndex) => ({ gamePlayer, originalIndex }))
-    .filter(({ gamePlayer }) => gamePlayer.userId !== currentUser.id) ?? []
+    .filter(({ gamePlayer }) => gamePlayer.userId !== currentUser.id)
+    .sort((first, second) => {
+      const playerCount = game?.players.length ?? 1
+      const firstRelative = (first.originalIndex - currentPlayerIndex + playerCount) % playerCount
+      const secondRelative = (second.originalIndex - currentPlayerIndex + playerCount) % playerCount
+
+      return firstRelative - secondRelative
+    }) ?? []
   const nextLevelAt =
     room.mode === 'tournament' && game
       ? game.levelStartedAt + (room.settings as TournamentSettings).levelMinutes * 60_000
@@ -1945,29 +3487,195 @@ function GameScreen({
     secondsUntilNextLevel === null
       ? '--:--'
       : `${Math.floor(secondsUntilNextLevel / 60)}:${String(secondsUntilNextLevel % 60).padStart(2, '0')}`
-  const secondActionLabel = callAmount > 0 ? `Call ${money(callAmount)}` : 'Check'
+  const isAllInCall = Boolean(currentGamePlayer && callAmount > 0 && callAmount >= currentGamePlayer.stack)
+  const secondActionLabel = isAllInCall
+    ? `ALL-IN ${money(currentGamePlayer?.stack ?? 0)}`
+    : callAmount > 0
+      ? `Call ${money(callAmount)}`
+      : 'Check'
+  const isFacingBet = (game?.currentBet ?? 0) > 0
+  const multiplierOptions = isFacingBet
+    ? [
+        { label: '2x', value: 2 },
+        { label: '2.5x', value: 2.5 },
+        { label: '3x', value: 3 },
+        { label: '5x', value: 5 },
+      ]
+    : [
+        { label: '1/3', value: 1 / 3 },
+        { label: '1/2', value: 1 / 2 },
+        { label: '2/3', value: 2 / 3 },
+        { label: 'pot', value: 1 },
+      ]
   const tableRotationOffset = currentPlayerIndex >= 0 ? currentPlayerIndex : 0
-  const showWinBadge = Boolean(
-    game?.completedAt && now - game.completedAt < 1000 && game.winnerIds.length > 0,
-  )
+  const isShowdownComplete = game?.phase === 'complete' && game.handSummary !== '他のプレイヤーが全員フォールド'
+  const isRunoutReveal = game ? shouldRevealRunoutHands(game) : false
+  const isBustedCashPlayer =
+    room.mode === 'cash' &&
+    game?.phase === 'complete' &&
+    currentGamePlayer !== undefined &&
+    currentGamePlayer.stack <= 0
+  const isWaitingForNextHand = Boolean(game && !currentGamePlayer && room.players.includes(currentUser.id))
+  const showWinBadge = Boolean(game?.phase === 'complete' && game.winnerIds.length > 0)
+  const isDraw = Boolean(game?.phase === 'complete' && game.winnerIds.length > 1)
+  const showSoloWinBadge = showWinBadge && !isDraw
+  const [showBustedCashNotice, setShowBustedCashNotice] = useState(false)
+
+  const [allInFlash, setAllInFlash] = useState(false)
+  const prevAllInCount = useRef(0)
+  const previousAllInHandId = useRef<string | null>(null)
+  const previousHandId = useRef<string | null>(null)
+  const previousCommunityCount = useRef(0)
+  const previousLogCount = useRef(0)
+  const previousCompletedHandId = useRef<string | null>(null)
 
   useEffect(() => {
-    const intervalId = window.setInterval(() => setNow(Date.now()), 1000)
+    if (!game) return
+    if (previousAllInHandId.current !== game.handId) {
+      previousAllInHandId.current = game.handId
+      setAllInFlash(false)
+      prevAllInCount.current = game.players.filter(p => p.stack === 0 && p.committed > 0).length
+      return
+    }
+    const allInCount = game.players.filter(p => p.stack === 0 && p.committed > 0).length
+    const timeoutIds: number[] = []
 
+    if (allInCount > prevAllInCount.current) {
+      timeoutIds.push(window.setTimeout(() => setAllInFlash(false), 0))
+      timeoutIds.push(window.setTimeout(() => setAllInFlash(true), 0))
+      timeoutIds.push(window.setTimeout(() => setAllInFlash(false), 1000))
+      playPokerSound('allIn')
+    } else if (game.phase === 'complete') {
+      timeoutIds.push(window.setTimeout(() => setAllInFlash(false), 0))
+    }
+    prevAllInCount.current = allInCount
+
+    return () => {
+      timeoutIds.forEach((timeoutId) => window.clearTimeout(timeoutId))
+    }
+  }, [game])
+
+  useEffect(() => {
+    if (isBustedCashPlayer) {
+      window.setTimeout(() => setShowBustedCashNotice(true), 0)
+    }
+  }, [isBustedCashPlayer])
+
+  useEffect(() => {
+    if (!game) return
+
+    if (previousHandId.current !== game.handId) {
+      previousHandId.current = game.handId
+      previousCommunityCount.current = game.communityCards.length
+      previousLogCount.current = game.log.length
+      previousCompletedHandId.current = null
+      playPokerSound('deal')
+      return
+    }
+
+    if (game.log.length > previousLogCount.current) {
+      const latestLog = game.log.at(-1) ?? ''
+
+      if (latestLog.includes('フォールド')) playPokerSound('fold')
+      else if (latestLog.includes('オールイン')) playPokerSound('allIn')
+      else playPokerSound('action')
+    }
+    previousLogCount.current = game.log.length
+
+    if (game.communityCards.length !== previousCommunityCount.current) {
+      if (game.communityCards.length === 3) playPokerSound('flop')
+      if (game.communityCards.length === 4) playPokerSound('turn')
+      if (game.communityCards.length === 5) playPokerSound('river')
+    }
+    previousCommunityCount.current = game.communityCards.length
+
+    if (game.phase === 'complete' && previousCompletedHandId.current !== game.handId) {
+      previousCompletedHandId.current = game.handId
+      playPokerSound(game.winnerIds.includes(currentUser.id) ? 'win' : 'loss')
+    }
+  }, [currentUser.id, game])
+
+  const displayedCards = useMemo(() => game?.communityCards ?? [], [game?.communityCards])
+  const winnerBestCards =
+    game?.phase === 'complete'
+      ? new Map(
+          game.winnerIds.map((winnerId) => {
+            const winnerPlayer = game.players.find((player) => player.userId === winnerId)
+
+            return [
+              winnerId,
+              winnerPlayer
+                ? bestHandCardSet([...winnerPlayer.holeCards, ...game.communityCards])
+                : new Set<string>(),
+            ] as const
+          }),
+        )
+      : new Map<string, Set<string>>()
+  const highlightedCommunityCards =
+    game?.phase === 'complete'
+      ? new Set(
+          [...winnerBestCards.values()]
+            .flatMap((cardSet) => [...cardSet])
+            .filter((card) => game.communityCards.includes(card)),
+        )
+      : new Set<string>()
+  const myHoleCards = currentGamePlayer?.holeCards.join(',') ?? ''
+  const myHandRank =
+    myHoleCards && displayedCards.length > 0
+      ? solveHandLabel([...myHoleCards.split(','), ...displayedCards])
+      : null
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => setNow(Date.now()), 200)
     return () => window.clearInterval(intervalId)
   }, [])
+
+  // isMyTurnに関わらず常に経過時間を計算することで全クライアントのタイマーを同期
+  const turnElapsed = Math.min((now - (game?.turnStartedAt ?? now)) / 1000, TURN_SECONDS)
 
   const submitRaise = () => {
     if (!currentGamePlayer || !canRaise) return
 
     if (normalizedRaiseAmount === maxRaiseAmount && normalizedRaiseAmount < minimumRaiseAmount) {
+      playPokerSound('allIn')
       onAction('allIn')
       setRaiseAmount(0)
       return
     }
 
+    playPokerSound('action')
     onAction('raise', currentGamePlayer.bet + normalizedRaiseAmount)
     setRaiseAmount(0)
+  }
+
+  const submitMultiplierRaise = (multiplier: number) => {
+    if (!game || !currentGamePlayer || !isMyTurn) return
+
+    const currentStreetTotal = game.players.reduce((total, player) => total + Math.max(0, player.bet), 0)
+    const baseBet = isFacingBet ? game.currentBet : game.pot + currentStreetTotal
+    const targetBet = Math.max(
+      currentGamePlayer.bet + minimumRaiseAmount,
+      Math.round((baseBet * multiplier) / 100) * 100,
+    )
+
+    playPokerSound('action')
+    onAction('raise', targetBet)
+  }
+
+  const submitAction = (action: GameAction) => {
+    playPokerSound(action === 'allIn' ? 'allIn' : 'action')
+    onAction(action)
+  }
+
+  const requestFold = () => {
+    if (!isMyTurn) return
+
+    if (callAmount === 0) {
+      setShowFoldConfirm(true)
+      return
+    }
+
+    submitAction('fold')
   }
 
   if (!game) {
@@ -1983,6 +3691,16 @@ function GameScreen({
 
   return (
     <section className="game-screen">
+      {room.mode === 'cash' && (
+        <button
+          type="button"
+          className="match-rank-button"
+          aria-label="マッチランク表"
+          onClick={() => setShowMatchRanks(true)}
+        >
+          凸
+        </button>
+      )}
       <button
         type="button"
         className="table-info-button"
@@ -1991,43 +3709,60 @@ function GameScreen({
       >
         ⌕
       </button>
-      {showInfo && (
-        <div className="table-info-popover">
-          <span>Hand {game.handNumber ?? 1}</span>
-          <span>Level {game.level ?? 1}</span>
-          <span>Next {countdown}</span>
-          <button type="button" className="danger-button" onClick={onRequestEnd}>
-            {room.endAfterHand ? '終了予約済み' : 'ゲーム終了'}
-          </button>
-        </div>
+	      {showInfo && (
+	        <div className="table-info-popover">
+	          <span>Hand {game.handNumber ?? 1}</span>
+	          <span>Level {game.level ?? 1}</span>
+	          <span>Next {countdown}</span>
+	          <button type="button" className="danger-button" onClick={onRequestEnd}>
+	            {room.endAfterHand ? '終了予約済み' : 'ゲーム終了'}
+	          </button>
+	          <button type="button" className="ghost-button" onClick={onLeave}>
+	            退出
+	          </button>
+	        </div>
+	      )}
+	      {isWaitingForNextHand && (
+	        <p className="late-join-notice">参加しました。次のハンドから着席します。</p>
+	      )}
+	      {showMatchRanks && (
+        <RankTableModal users={players} onClose={() => setShowMatchRanks(false)} />
       )}
-      <div className="poker-table">
-        <div className="table-center">
-          <div className="phase-label">{phaseLabel(game.phase)}</div>
+	      <div className="poker-table">
+	        <div className="table-center">
+	          <div className="pot-display">POT {money(game.pot)}</div>
           <div className="community-cards">
-            {game.communityCards.map((card) => (
-              <span className={`game-card ${cardClass(card)}`} key={card}>
+            {displayedCards.map((card, idx) => (
+              <span
+	                className={`game-card ${cardClass(card)} ${
+	                  isShowdownComplete && !isDraw
+	                    ? highlightedCommunityCards.has(card)
+	                      ? 'winning-card'
+	                      : 'dimmed-card'
+                    : ''
+                }`}
+                key={card}
+                style={{ animationDelay: `${idx * 0.12}s` }}
+              >
                 {displayCard(card)}
               </span>
             ))}
-            {Array.from({ length: 5 - game.communityCards.length }).map((_, index) => (
+            {Array.from({ length: 5 - displayedCards.length }).map((_, index) => (
               <span className="game-card hidden-card" key={`hidden-${index}`}>
                 ?
               </span>
             ))}
           </div>
-          <div className="pot-row">
-            <ChipPile amount={game.pot} className="pot-chip-pile" />
-            <div className="pot-display">POT {money(game.pot)}</div>
-          </div>
+          {myHandRank && <div className="my-hand-rank">{myHandRank}</div>}
         </div>
         {opponentSeats.map(({ gamePlayer, originalIndex }, index) => {
           const player = players.find((candidate) => candidate.id === gamePlayer.userId)
           const isWinner = game.winnerIds.includes(gamePlayer.userId)
+          const playerBestCards = winnerBestCards.get(gamePlayer.userId) ?? new Set<string>()
           const totalOpponents = Math.max(1, opponentSeats.length)
           const angle = totalOpponents === 1 ? 270 : 205 + (130 * index) / (totalOpponents - 1)
           const x = 50 + 42 * Math.cos((angle * Math.PI) / 180)
-          const y = 50 + 36 * Math.sin((angle * Math.PI) / 180)
+          const y = 40 + 30 * Math.sin((angle * Math.PI) / 180)
           const rotatedSeatIndex =
             game.players.length > 0
               ? ((originalIndex - tableRotationOffset + game.players.length) % game.players.length) + 1
@@ -2037,73 +3772,246 @@ function GameScreen({
 
           return (
             <div key={player.id}>
-              <ChipPile
-                amount={gamePlayer.stack}
-                className="seat-stack-pile"
-                style={{
-                  '--seat-x': `${x - 9}%`,
-                  '--seat-y': `${y}%`,
-                } as CSSProperties}
-              />
               <div
                 className={`seat opponent-seat ${actingPlayer?.userId === player.id ? 'active-seat' : ''} ${
                   gamePlayer.status === 'folded' ? 'folded-seat' : ''
-                } ${isWinner ? 'winner-seat' : ''}`}
+	                } ${showSoloWinBadge && isWinner ? 'winner-seat' : ''} ${isShowdownComplete && !isWinner && gamePlayer.status !== 'folded' ? 'loss-seat' : ''}`}
                 style={{
                   '--seat-x': `${x}%`,
                   '--seat-y': `${y}%`,
                 } as CSSProperties}
               >
-                {showWinBadge && isWinner && <span className="win-badge">WIN</span>}
-                <span className="role-badge">{roleForSeat(game, originalIndex) || rotatedSeatIndex}</span>
-                <Avatar user={player} size="small" />
-                <strong>{player.username}</strong>
-                <span>{money(gamePlayer.stack)}</span>
-                {game.phase === 'complete' && (
-                  <div className="showdown-hand">
-                    {gamePlayer.holeCards.map((card) => (
-                      <span className={`showdown-card ${cardClass(card)}`} key={card}>
-                        {displayCard(card)}
+                <strong className="seat-name">{player.username}</strong>
+                <div className="avatar-container">
+                  {gamePlayer.status === 'folded' && <div className="folded-overlay">Fold</div>}
+                  {actingPlayer?.userId === player.id && (
+                    <svg className="turn-timer-ring-svg" viewBox="0 0 100 100">
+                      <circle cx="50" cy="50" r="48" className="turn-timer-ring-track" />
+                      <circle cx="50" cy="50" r="48" className="turn-timer-ring-fill" strokeDasharray="301.59" style={{ strokeDashoffset: 301.59 * (turnElapsed / TURN_SECONDS) }} />
+                    </svg>
+                  )}
+	                  {showWinBadge && isWinner && (
+	                    <span className={`win-badge ${isDraw ? 'draw-badge' : ''}`}>{isDraw ? 'DRAW' : 'WIN'}</span>
+	                  )}
+                  {isShowdownComplete && !isWinner && gamePlayer.status !== 'folded' && (
+                    <span className="loss-badge">LOSS</span>
+                  )}
+                  {(() => {
+                    const role = roleForSeat(game, originalIndex)
+
+                    return (
+                      <span className={`role-badge ${roleClass(role)}`}>
+                        {role || rotatedSeatIndex}
                       </span>
-                    ))}
+                    )
+                  })()}
+                  <Avatar user={player} size="small" />
+                </div>
+                <div className="seat-stack">
+                  <div className="seat-stack-row">
+                    {money(gamePlayer.stack)}
+                    {showWinBadge && isWinner && (
+                      <span className="win-payout-text">+{money(game.payouts?.[gamePlayer.userId] || 0)}</span>
+                    )}
+                  </div>
+                </div>
+                {(isShowdownComplete || isRunoutReveal) && gamePlayer.status !== 'folded' && (
+                  <div className="showdown-info">
+                    <div className="showdown-hand">
+                      {gamePlayer.holeCards.map((card) => (
+                        <span
+                          className={`showdown-card ${cardClass(card)} ${
+	                            isShowdownComplete && !isDraw
+	                              ? isWinner && playerBestCards.has(card)
+	                                ? 'winning-card'
+	                                : 'dimmed-card'
+                              : ''
+                          }`}
+                          key={card}
+                        >
+                          {displayCard(card)}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="showdown-rank">
+                      {solveHandLabel([...gamePlayer.holeCards, ...displayedCards]) ?? '判定待ち'}
+                    </div>
                   </div>
                 )}
               </div>
-              <ChipPile
-                amount={gamePlayer.bet}
-                className="bet-chip-pile"
-                style={{
-                  '--seat-x': `${x + (50 - x) * 0.35}%`,
-                  '--seat-y': `${y + (50 - y) * 0.35}%`,
-                } as CSSProperties}
-              />
+              {gamePlayer.lastAction === 'check' ? (
+                <div className="action-text check-text" style={{ '--seat-x': `${x + (x < 50 ? 16 : -16)}%`, '--seat-y': `${y + 5}%` } as CSSProperties}>Check</div>
+              ) : (
+                <>
+                  <ChipPile
+                    amount={Math.max(0, gamePlayer.bet)}
+                    className={`bet-chip-pile ${gamePlayer.lastAction === 'raise' ? 'raise-bet' : gamePlayer.lastAction === 'call' ? 'call-bet' : ''}`}
+                    style={{
+                      '--seat-x': `${x + (x < 50 ? 16 : -16)}%`,
+                      '--seat-y': `${y + 5}%`,
+                    } as CSSProperties}
+                  />
+                  {gamePlayer.stack === 0 && gamePlayer.committed > 0 && <div className="action-text all-in-text" style={{ '--seat-x': `${x + (x < 50 ? 26 : -26)}%`, '--seat-y': `${y + 5}%` } as CSSProperties}>ALL-IN</div>}
+                  {gamePlayer.stack > 0 && gamePlayer.lastAction === 'call' && <div className="action-text check-text" style={{ '--seat-x': `${x + (x < 50 ? 26 : -26)}%`, '--seat-y': `${y + 5}%` } as CSSProperties}>Call</div>}
+                  {gamePlayer.stack > 0 && gamePlayer.lastAction === 'raise' && <div className="action-text raise-text" style={{ '--seat-x': `${x + (x < 50 ? 26 : -26)}%`, '--seat-y': `${y + 5}%` } as CSSProperties}>Raise</div>}
+                </>
+              )}
             </div>
           )
         })}
       </div>
-      <div className="self-player">
-        {showWinBadge && game.winnerIds.includes(currentUser.id) && <span className="win-badge">WIN</span>}
-        {currentPlayerIndex >= 0 && <span className="role-badge">{roleForSeat(game, currentPlayerIndex) || 'ME'}</span>}
-        <ChipPile amount={currentGamePlayer?.stack ?? currentUser.chips} className="self-stack-pile" />
-        <Avatar user={currentUser} size="small" />
-        <div>
-          <strong>{currentUser.username}</strong>
-          <span>{money(currentGamePlayer?.stack ?? currentUser.chips)}</span>
+      <div className="game-bottom-strip">
+        <div className="self-player">
+          <strong className="self-name">{currentUser.username}</strong>
+          <div className="avatar-container">
+            {currentGamePlayer?.status === 'folded' && <div className="folded-overlay">Fold</div>}
+            {isMyTurn && (
+              <svg className="turn-timer-ring-svg" viewBox="0 0 100 100">
+                <circle cx="50" cy="50" r="48" className="turn-timer-ring-track" />
+                <circle cx="50" cy="50" r="48" className="turn-timer-ring-fill" strokeDasharray="301.59" style={{ strokeDashoffset: 301.59 * (turnElapsed / TURN_SECONDS) }} />
+              </svg>
+            )}
+	            {showWinBadge && game.winnerIds.includes(currentUser.id) && (
+	              <span className={`win-badge ${isDraw ? 'draw-badge' : ''}`}>{isDraw ? 'DRAW' : 'WIN'}</span>
+	            )}
+            {isShowdownComplete && !game.winnerIds.includes(currentUser.id) && currentGamePlayer?.status !== 'folded' && (
+              <span className="loss-badge">LOSS</span>
+            )}
+            {currentPlayerIndex >= 0 && (() => {
+              const role = roleForSeat(game, currentPlayerIndex)
+
+              return (
+                <span className={`role-badge self-role-badge ${roleClass(role)}`}>
+                  {role || 'ME'}
+                </span>
+              )
+            })()}
+            <span
+              className={
+	                showSoloWinBadge && game.winnerIds.includes(currentUser.id)
+                  ? 'win-avatar-wrap'
+                  : isShowdownComplete && !game.winnerIds.includes(currentUser.id) && currentGamePlayer?.status !== 'folded'
+                    ? 'loss-avatar-wrap'
+                    : ''
+              }
+            >
+              <Avatar user={currentUser} size="small" />
+            </span>
+          </div>
+          <div className="self-stack-text">
+            <div className="seat-stack-row">
+              {money(currentGamePlayer?.stack ?? currentUser.chips)}
+              {showWinBadge && game.winnerIds.includes(currentUser.id) && (
+                <span className="win-payout-text">+{money(game.payouts?.[currentUser.id] || 0)}</span>
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="self-hand">
+          {(currentGamePlayer?.holeCards ?? []).map((card) => (
+            <span
+	              className={`self-card ${cardClass(card)} ${
+	                isShowdownComplete && !isDraw
+	                  ? game.winnerIds.includes(currentUser.id) && (winnerBestCards.get(currentUser.id)?.has(card) ?? false)
+	                    ? 'winning-card'
+                    : 'dimmed-card'
+                  : ''
+              }`}
+              key={card}
+            >
+              {displayCard(card)}
+            </span>
+          ))}
+        </div>
+        <div className="action-bar arc-action-bar">
+          <div className="raise-slider">
+            <span className="raise-amount-text">Raise {money(normalizedRaiseAmount)}</span>
+            <ArcSlider
+              min={0}
+              max={maxRaiseAmount}
+              step={100}
+              value={normalizedRaiseAmount}
+              multiplierOptions={multiplierOptions}
+              onChange={(v: number) => setRaiseAmount(v)}
+              onEnd={submitRaise}
+              onMultiplier={submitMultiplierRaise}
+              disabled={!isMyTurn}
+            />
+          </div>
+          <div className="action-buttons">
+            <button type="button" onClick={requestFold} disabled={!isMyTurn}>
+              Fold
+            </button>
+            <button
+              type="button"
+              className={isAllInCall ? 'danger-button all-in-call-button' : 'primary-button'}
+              onClick={() => submitAction(isAllInCall ? 'allIn' : callAmount > 0 ? 'call' : 'check')}
+              disabled={!isMyTurn}
+            >
+              {secondActionLabel}
+            </button>
+          </div>
         </div>
       </div>
-      <div className="self-hand">
-        {(currentGamePlayer?.holeCards ?? []).map((card) => (
-          <span className={`self-card ${cardClass(card)}`} key={card}>
-            {displayCard(card)}
-          </span>
-        ))}
-      </div>
-      <ChipPile amount={currentGamePlayer?.bet ?? 0} className="self-bet-pile" />
+      {currentGamePlayer?.lastAction === 'check' ? (
+         <div className="action-text check-text self-check-text">Check</div>
+      ) : (
+        <>
+          <ChipPile amount={Math.max(0, currentGamePlayer?.bet ?? 0)} className={`self-bet-pile ${currentGamePlayer?.lastAction === 'raise' ? 'raise-bet' : currentGamePlayer?.lastAction === 'call' ? 'call-bet' : ''}`} />
+          {currentGamePlayer?.stack === 0 && currentGamePlayer?.committed > 0 && <div className="action-text all-in-text self-action-label-right">ALL-IN</div>}
+          {currentGamePlayer?.stack !== 0 && currentGamePlayer?.lastAction === 'call' && <div className="action-text check-text self-action-label-right">Call</div>}
+          {currentGamePlayer?.stack !== 0 && currentGamePlayer?.lastAction === 'raise' && <div className="action-text raise-text self-action-label-right">Raise</div>}
+        </>
+      )}
+      {allInFlash && <div className="all-in-flash">ALL-IN</div>}
+      {showFoldConfirm && isMyTurn && callAmount === 0 && (
+        <div className="fold-confirm-overlay" role="dialog" aria-modal="true">
+          <div className="fold-confirm-panel">
+            <p>Checkできますが本当にFoldしますか？</p>
+            <div className="fold-confirm-actions">
+              <button
+                type="button"
+                className="danger-button"
+                onClick={() => {
+                  setShowFoldConfirm(false)
+                  submitAction('fold')
+                }}
+              >
+                はいFold
+              </button>
+              <button type="button" className="primary-button" onClick={() => setShowFoldConfirm(false)}>
+                いいえ
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {showBustedCashNotice && (
+        <div className="ranking-overlay">
+          <div className="ranking-panel">
+            <p className="eyebrow">chip reset</p>
+            <h1>チップがなくなりました</h1>
+            <p className="lead">
+              所持チップが{money(INITIAL_CHIPS)}に回復します。ランクは所持チップ額に応じて更新されます。
+            </p>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => {
+                setShowBustedCashNotice(false)
+                onHome()
+              }}
+            >
+              ホームに戻る
+            </button>
+          </div>
+        </div>
+      )}
       {room.status === 'finished' && (
         <div className="ranking-overlay">
           <div className="ranking-panel">
-            <p className="eyebrow">{championName ? 'tournament complete' : 'game complete'}</p>
-            <h1>チップ順位</h1>
+            <p className="eyebrow">{championName ? 'tournament complete' : cashWinnerName ? 'cash game complete' : 'game complete'}</p>
+            <h1>{cashWinnerName ? `${cashWinnerName} 優勝` : 'チップ順位'}</h1>
             <div className="ranking-list">
               {ranking.map(({ gamePlayer, user }, index) => (
                 <div className="ranking-row" key={user.id}>
@@ -2120,58 +4028,41 @@ function GameScreen({
           </div>
         </div>
       )}
-      <div className="action-bar">
-        <label className="raise-slider">
-          <span>Raise {money(normalizedRaiseAmount)}</span>
-          <input
-            type="range"
-            min="0"
-            max={maxRaiseAmount}
-            step="100"
-            value={normalizedRaiseAmount}
-            onChange={(event) => setRaiseAmount(Number(event.target.value))}
-            onPointerUp={submitRaise}
-            onTouchEnd={submitRaise}
-            disabled={!isMyTurn}
-          />
-        </label>
-        <div className="action-buttons">
-          <button type="button" onClick={() => onAction('fold')} disabled={!isMyTurn}>
-            Fold
-          </button>
-          <button
-            type="button"
-            className="primary-button"
-            onClick={() => onAction(callAmount > 0 ? 'call' : 'check')}
-            disabled={!isMyTurn}
-          >
-            {secondActionLabel}
-          </button>
-        </div>
-        <button
-          type="button"
-          className="leave-table-button"
-          onClick={onLeave}
-          aria-label={isHost ? '部屋を閉じる' : '退室'}
-        >
-          ×
-        </button>
-      </div>
-      {!isMyTurn && game.phase !== 'complete' && (
-        <p className="hint">
-          {actingPlayer
-            ? `${users.find((user) => user.id === actingPlayer.userId)?.username ?? 'プレイヤー'} のアクション待ち`
-            : '進行待ち'}
-        </p>
-      )}
     </section>
   )
 }
 
+function avatarStarBadge(user: User) {
+  const recoveryStars = Math.max(0, user.recoveryStars ?? 0)
+
+  if (recoveryStars > 0) {
+    return {
+      kind: 'red' as const,
+      label: recoveryStars === 1 ? '★' : `★${recoveryStars - 1}`,
+    }
+  }
+
+  const kingStars = blackKingStarCount(user.chips)
+
+  if (kingStars > 0) {
+    return {
+      kind: 'yellow' as const,
+      label: `★${kingStars}`,
+    }
+  }
+
+  return null
+}
+
 function Avatar({ user, size }: { user: User; size: 'small' | 'medium' | 'large' }) {
+  const starBadge = avatarStarBadge(user)
+
   return (
     <span className={`avatar avatar-${size} rank-${user.rank}`}>
       <img src={user.avatar} alt={`${user.username} icon`} />
+      {starBadge && (
+        <span className={`rank-star-badge rank-star-badge-${starBadge.kind}`}>{starBadge.label}</span>
+      )}
     </span>
   )
 }
