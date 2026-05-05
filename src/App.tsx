@@ -153,7 +153,7 @@ type Screen =
 const STORAGE_KEY = 'poker-app-state-v1'
 const DEVICE_ID_KEY = 'poker-device-id-v1'
 const FIRESTORE_STATE_PATH = ['pokerRooms', 'main'] as const
-const APP_VERSION = 'v0.7.2'
+const APP_VERSION = 'v0.7.3'
 const INITIAL_CHIPS = 50000
 const RANK_STEP_CHIPS = 100000
 const BLACK_KING_CHIPS = 900000
@@ -660,15 +660,15 @@ function shuffleDeck(deck: string[]) {
   return shuffled
 }
 
-function findNextSeatIndex(
+function clockwiseSeatIndex(
   players: GamePlayer[],
-  currentIndex: number,
+  afterIndex: number,
   canUseSeat: (player: GamePlayer) => boolean,
 ) {
   if (players.length === 0) return null
 
   for (let offset = 1; offset <= players.length; offset += 1) {
-    const index = (currentIndex + offset) % players.length
+    const index = (afterIndex + offset + players.length) % players.length
     const player = players[index]
 
     if (player && canUseSeat(player)) return index
@@ -677,10 +677,10 @@ function findNextSeatIndex(
   return null
 }
 
-function nextPlayableSeatIndex(players: GamePlayer[], currentIndex: number) {
+function nextFundedSeatIndex(players: GamePlayer[], afterIndex: number) {
   return (
-    findNextSeatIndex(players, currentIndex, (player) => player.stack > 0 && player.status !== 'out') ??
-    currentIndex
+    clockwiseSeatIndex(players, afterIndex, (player) => player.stack > 0 && player.status !== 'out') ??
+    afterIndex
   )
 }
 
@@ -688,42 +688,38 @@ function activeContenders(players: GamePlayer[]) {
   return players.filter((player) => player.status !== 'folded' && player.status !== 'out')
 }
 
-function canTakeTurn(player: GamePlayer) {
+function canAct(player: GamePlayer) {
   return player.status === 'active' && player.stack > 0
 }
 
+function activeActionCount(players: GamePlayer[]) {
+  return players.filter(canAct).length
+}
+
 function canContinueBetting(players: GamePlayer[]) {
-  return players.filter(canTakeTurn).length >= 2
+  return activeActionCount(players) >= 2
 }
 
-function needsAction(
-  player: GamePlayer,
-  currentBet: number,
-  actedPlayerIds: Set<string>,
-  canStillBetOrRaise: boolean,
-) {
-  if (!canTakeTurn(player)) return false
+function playerNeedsAction(game: GameState, player: GamePlayer) {
+  if (!canAct(player)) return false
+  if (player.bet < game.currentBet) return true
 
-  return player.bet < currentBet || (canStillBetOrRaise && !actedPlayerIds.has(player.userId))
+  return canContinueBetting(game.players) && !game.actedPlayerIds.includes(player.userId)
 }
 
-function nextActionSeatIndex(game: GameState, currentIndex: number) {
-  const actedPlayerIds = new Set(game.actedPlayerIds)
-  const canStillBetOrRaise = canContinueBetting(game.players)
-
-  return findNextSeatIndex(game.players, currentIndex, (player) =>
-    needsAction(player, game.currentBet, actedPlayerIds, canStillBetOrRaise),
-  )
+function nextActionSeatIndex(game: GameState, afterIndex: number) {
+  return clockwiseSeatIndex(game.players, afterIndex, (player) => playerNeedsAction(game, player))
 }
 
-function firstActionSeatIndex(game: GameState) {
-  const startIndex = game.phase === 'preflop' ? game.bigBlindIndex : game.dealerIndex
-
-  return nextActionSeatIndex(game, startIndex)
+function firstActionAnchorIndex(game: GameState) {
+  return game.phase === 'preflop' ? game.bigBlindIndex : game.dealerIndex
 }
 
-function firstLiveSeatIndex(players: GamePlayer[], currentIndex: number) {
-  return findNextSeatIndex(players, currentIndex, (player) => player.status !== 'out' && player.status !== 'folded')
+function canPlayerRaise(game: GameState, player: GamePlayer) {
+  if (!canAct(player) || !canContinueBetting(game.players)) return false
+  if (player.bet < game.currentBet && game.actedPlayerIds.includes(player.userId)) return false
+
+  return player.stack > 0
 }
 
 function createGameState(room: Room, users: User[], previousGame?: GameState) {
@@ -768,11 +764,11 @@ function createGameState(room: Room, users: User[], previousGame?: GameState) {
   const playablePlayers = players.filter((player) => player.stack > 0)
   const fallbackDealerIndex = playablePlayers[0]?.seatIndex ?? 0
   const dealerIndex = previousGame
-    ? nextPlayableSeatIndex(players, previousGame.dealerIndex)
+    ? nextFundedSeatIndex(players, previousGame.dealerIndex)
     : fallbackDealerIndex
   const smallBlindIndex =
-    playablePlayers.length === 2 ? dealerIndex : nextPlayableSeatIndex(players, dealerIndex)
-  const bigBlindIndex = nextPlayableSeatIndex(players, smallBlindIndex)
+    playablePlayers.length === 2 ? dealerIndex : nextFundedSeatIndex(players, dealerIndex)
+  const bigBlindIndex = nextFundedSeatIndex(players, smallBlindIndex)
 
   const payToPot = (playerIndex: number, amount: number) => {
     const player = players[playerIndex]
@@ -809,12 +805,7 @@ function createGameState(room: Room, users: User[], previousGame?: GameState) {
   postBlind(bigBlindIndex, bigBlind)
 
   const currentBet = Math.max(players[smallBlindIndex].bet, players[bigBlindIndex].bet)
-  const currentTurnIndex =
-    findNextSeatIndex(players, bigBlindIndex, (player) =>
-      needsAction(player, currentBet, new Set(), canContinueBetting(players)),
-    ) ?? nextPlayableSeatIndex(players, bigBlindIndex)
-
-  return {
+  const game: GameState = {
     handId: makeId('HAND'),
     handNumber: (previousGame?.handNumber ?? 0) + 1,
     startedAt: now,
@@ -826,7 +817,7 @@ function createGameState(room: Room, users: User[], previousGame?: GameState) {
     dealerIndex,
     smallBlindIndex,
     bigBlindIndex,
-    currentTurnIndex,
+    currentTurnIndex: bigBlindIndex,
     currentBet,
     lastRaiseAmount: bigBlind,
     level,
@@ -842,6 +833,8 @@ function createGameState(room: Room, users: User[], previousGame?: GameState) {
     ],
     players,
   }
+
+  return resolveTurnFlow(game, { afterIndex: bigBlindIndex, resetClock: true, now })
 }
 
 function normalizeUserChips(user: User, nextChips: number) {
@@ -1097,7 +1090,59 @@ function collectStreetBets(game: GameState) {
   }
 }
 
-function advanceStreet(game: GameState) {
+function prepareStreetAdvance(game: GameState, now = Date.now()) {
+  if (game.pendingAdvanceAt) return game
+
+  return {
+    ...game,
+    pendingAdvanceAt: now + 1000,
+  }
+}
+
+function isBettingRoundComplete(game: GameState) {
+  if (activeContenders(game.players).length <= 1) return true
+
+  return !game.players.some((player) => playerNeedsAction(game, player))
+}
+
+type TurnFlowOptions = {
+  afterIndex?: number
+  resetClock?: boolean
+  now?: number
+}
+
+function resolveTurnFlow(game: GameState, options: TurnFlowOptions = {}) {
+  const now = options.now ?? Date.now()
+
+  if (game.phase === 'complete' || game.pendingAdvanceAt) return game
+
+  if (activeContenders(game.players).length <= 1) {
+    return finishWithSingleWinner(game)
+  }
+
+  if (isBettingRoundComplete(game)) {
+    return prepareStreetAdvance(game, now)
+  }
+
+  const currentPlayer = game.players[game.currentTurnIndex]
+
+  if (options.afterIndex === undefined && currentPlayer && playerNeedsAction(game, currentPlayer)) {
+    return game
+  }
+
+  const nextIndex = nextActionSeatIndex(game, options.afterIndex ?? game.currentTurnIndex)
+
+  if (nextIndex === null) return prepareStreetAdvance(game, now)
+  if (!options.resetClock && nextIndex === game.currentTurnIndex) return game
+
+  return {
+    ...game,
+    currentTurnIndex: nextIndex,
+    turnStartedAt: now,
+  }
+}
+
+function advanceStreet(game: GameState, now = Date.now()) {
   const { pendingAdvanceAt: _pendingAdvanceAt, ...readyGame } = game
 
   void _pendingAdvanceAt
@@ -1108,7 +1153,7 @@ function advanceStreet(game: GameState) {
     currentBet: 0,
     lastRaiseAmount: collectedGame.bigBlind,
     actedPlayerIds: [],
-    turnStartedAt: Date.now(),
+    turnStartedAt: now,
   }
 
   if (game.phase === 'preflop') {
@@ -1121,90 +1166,32 @@ function advanceStreet(game: GameState) {
     return showdown({ ...nextGame, phase: 'showdown' })
   }
 
-  const currentTurnIndex =
-    firstActionSeatIndex(nextGame) ??
-    firstLiveSeatIndex(nextGame.players, nextGame.dealerIndex) ??
-    nextGame.currentTurnIndex
-
-  return {
-    ...nextGame,
-    currentTurnIndex,
-    turnStartedAt: Date.now(),
-    log: [...nextGame.log, `${phaseLabel(nextGame.phase)}へ進行しました。`],
-  }
-}
-
-function prepareStreetAdvance(game: GameState) {
-  return {
-    ...game,
-    pendingAdvanceAt: Date.now() + 1000,
-  }
-}
-
-function isBettingRoundComplete(game: GameState) {
-  const contenders = activeContenders(game.players)
-  const actedPlayerIds = new Set(game.actedPlayerIds)
-  const canStillBetOrRaise = canContinueBetting(game.players)
-
-  if (contenders.length <= 1) return true
-
-  return !game.players.some((player) =>
-    needsAction(player, game.currentBet, actedPlayerIds, canStillBetOrRaise),
+  return resolveTurnFlow(
+    {
+      ...nextGame,
+      log: [...nextGame.log, `${phaseLabel(nextGame.phase)}へ進行しました。`],
+    },
+    { afterIndex: firstActionAnchorIndex(nextGame), resetClock: true, now },
   )
 }
 
 function shouldAutoRunout(game: GameState) {
-  if (game.phase === 'complete' || game.pendingAdvanceAt) return false
-  if (activeContenders(game.players).length <= 1) return false
-  if (canContinueBetting(game.players)) return false
-
-  return isBettingRoundComplete(game)
+  return (
+    game.phase !== 'complete' &&
+    !game.pendingAdvanceAt &&
+    activeContenders(game.players).length > 1 &&
+    !canContinueBetting(game.players) &&
+    isBettingRoundComplete(game)
+  )
 }
 
 function shouldRevealRunoutHands(game: GameState) {
-  const isReadyForRunout =
-    Boolean(game.pendingAdvanceAt) ||
-    isBettingRoundComplete(game)
-
   return (
     game.phase !== 'complete' &&
     activeContenders(game.players).length > 1 &&
     !canContinueBetting(game.players) &&
-    isReadyForRunout
+    (Boolean(game.pendingAdvanceAt) || isBettingRoundComplete(game))
   )
-}
-
-function isCurrentTurnActionable(game: GameState) {
-  const actingPlayer = game.players[game.currentTurnIndex]
-
-  if (!actingPlayer) return false
-
-  return needsAction(
-    actingPlayer,
-    game.currentBet,
-    new Set(game.actedPlayerIds),
-    canContinueBetting(game.players),
-  )
-}
-
-function repairTurnCursor(game: GameState) {
-  if (game.phase === 'complete' || game.pendingAdvanceAt) {
-    return game
-  }
-
-  if (isBettingRoundComplete(game)) return prepareStreetAdvance(game)
-
-  if (isCurrentTurnActionable(game)) return game
-
-  const currentTurnIndex = nextActionSeatIndex(game, game.currentTurnIndex)
-
-  if (currentTurnIndex === null || currentTurnIndex === game.currentTurnIndex) return game
-
-  return {
-    ...game,
-    currentTurnIndex,
-    turnStartedAt: Date.now(),
-  }
 }
 
 function settleUpdatedRoom(room: Room, users: User[], game: GameState) {
@@ -1230,7 +1217,7 @@ function updateRoomGame(
 
   if (!room?.game) return null
 
-  const updatedGame = repairTurnCursor(updater(room, room.game))
+  const updatedGame = resolveTurnFlow(updater(room, room.game))
 
   if (updatedGame === room.game) return null
 
@@ -1255,23 +1242,30 @@ function phaseLabel(phase: GamePhase) {
   return labels[phase]
 }
 
+function markActed(actedPlayerIds: string[], userId: string) {
+  return [...new Set([...actedPlayerIds, userId])]
+}
+
 function applyGameAction(game: GameState, userId: string, action: GameAction, raiseTo?: number) {
-  if (game.phase === 'complete' || game.pendingAdvanceAt) return game
+  const now = Date.now()
+  const readyGame = resolveTurnFlow(game, { now })
 
-  const actingPlayer = game.players[game.currentTurnIndex]
+  if (readyGame !== game || readyGame.phase === 'complete' || readyGame.pendingAdvanceAt) return readyGame
 
-  if (!actingPlayer || actingPlayer.userId !== userId || actingPlayer.status !== 'active') {
-    return game
+  const actingPlayer = readyGame.players[readyGame.currentTurnIndex]
+
+  if (!actingPlayer || actingPlayer.userId !== userId || !playerNeedsAction(readyGame, actingPlayer)) {
+    return readyGame
   }
 
-  const players = game.players.map((player) => ({
+  const players = readyGame.players.map((player) => ({
     ...player,
-    committed: player.committed ?? player.bet ?? 0,
+    committed: player.committed ?? 0,
   }))
-  const player = players[game.currentTurnIndex]
-  let currentBet = game.currentBet
-  let lastRaiseAmount = game.lastRaiseAmount ?? game.bigBlind
-  let actedPlayerIds = [...new Set([...game.actedPlayerIds, userId])]
+  const player = players[readyGame.currentTurnIndex]
+  let currentBet = readyGame.currentBet
+  let lastRaiseAmount = readyGame.lastRaiseAmount || readyGame.bigBlind
+  let actedPlayerIds = markActed(readyGame.actedPlayerIds, userId)
   let logEntry = ''
 
   const pay = (amount: number) => {
@@ -1286,7 +1280,7 @@ function applyGameAction(game: GameState, userId: string, action: GameAction, ra
     return paid
   }
 
-  const updateBettingLead = (previousBet: number) => {
+  const acceptNewBet = (previousBet: number) => {
     if (player.bet <= previousBet) return
 
     const raiseAmount = player.bet - previousBet
@@ -1303,23 +1297,25 @@ function applyGameAction(game: GameState, userId: string, action: GameAction, ra
     player.lastAction = 'fold'
     logEntry = 'フォールド'
   } else if (action === 'check') {
-    if (player.bet !== currentBet) return game
+    if (player.bet !== currentBet) return readyGame
     player.lastAction = 'check'
     logEntry = 'チェック'
   } else if (action === 'call') {
     const paid = pay(currentBet - player.bet)
-    player.lastAction = 'call'
-    logEntry = `${money(paid)} コール`
+    player.lastAction = player.status === 'allIn' ? 'allIn' : 'call'
+    logEntry = player.status === 'allIn' ? `${money(paid)} オールインコール` : `${money(paid)} コール`
   } else if (action === 'raise') {
+    if (!canPlayerRaise(readyGame, actingPlayer)) return readyGame
+
     const previousBet = currentBet
     const minimumRaiseTo = currentBet + lastRaiseAmount
     const maxBet = player.bet + player.stack
     const targetBet = Math.min(maxBet, Math.max(raiseTo ?? minimumRaiseTo, minimumRaiseTo))
 
-    if (targetBet <= currentBet) return game
+    if (targetBet <= currentBet) return readyGame
 
     pay(targetBet - player.bet)
-    updateBettingLead(previousBet)
+    acceptNewBet(previousBet)
     player.lastAction = player.status === 'allIn' ? 'allIn' : 'raise'
     logEntry =
       player.status === 'allIn'
@@ -1327,41 +1323,31 @@ function applyGameAction(game: GameState, userId: string, action: GameAction, ra
         : `${money(player.bet)} までレイズ`
   } else if (action === 'allIn') {
     const previousBet = currentBet
+    const targetBet = player.bet + player.stack
+
+    if (targetBet > currentBet && !canPlayerRaise(readyGame, actingPlayer)) return readyGame
+
     const paid = pay(player.stack)
 
-    updateBettingLead(previousBet)
+    acceptNewBet(previousBet)
     player.lastAction = 'allIn'
     logEntry = `${money(paid)} オールイン`
   }
 
   const nextGame = {
-    ...game,
+    ...readyGame,
     players,
     currentBet,
     lastRaiseAmount,
     actedPlayerIds,
-    log: [...game.log, logEntry],
+    log: logEntry ? [...readyGame.log, logEntry] : readyGame.log,
   }
 
-  if (activeContenders(players).length === 1) {
-    return finishWithSingleWinner(nextGame)
-  }
-
-  if (isBettingRoundComplete(nextGame)) {
-    return prepareStreetAdvance(nextGame)
-  }
-
-  const currentTurnIndex = nextActionSeatIndex(nextGame, game.currentTurnIndex)
-
-  if (currentTurnIndex === null) {
-    return prepareStreetAdvance(nextGame)
-  }
-
-  return {
-    ...nextGame,
-    currentTurnIndex,
-    turnStartedAt: Date.now(),
-  }
+  return resolveTurnFlow(nextGame, {
+    afterIndex: readyGame.currentTurnIndex,
+    resetClock: true,
+    now,
+  })
 }
 
 type ArcSliderProps = {
@@ -2113,7 +2099,6 @@ function App() {
       !activeRoom?.game ||
       !activeRoom.game.pendingAdvanceAt ||
       !currentUser ||
-      activeRoom.hostId !== currentUser.id ||
       activeRoom.status !== 'playing' ||
       activeRoom.game.phase === 'complete'
     ) {
@@ -2143,13 +2128,12 @@ function App() {
     }, delay)
 
     return () => window.clearTimeout(timeoutId)
-    // The host advances the next street after the synced one-second action hold.
+    // Any seated client may advance a pending street; the transaction accepts only the latest matching state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     activeRoom?.game?.handId,
     activeRoom?.game?.pendingAdvanceAt,
     activeRoom?.game?.phase,
-    activeRoom?.hostId,
     activeRoom?.status,
     currentUser?.id,
   ])
@@ -2158,32 +2142,30 @@ function App() {
     if (
       !activeRoom?.game ||
       !currentUser ||
-      activeRoom.hostId !== currentUser.id ||
       activeRoom.status !== 'playing' ||
       activeRoom.game.pendingAdvanceAt ||
-      activeRoom.game.phase === 'complete' ||
-      shouldAutoRunout(activeRoom.game)
+      activeRoom.game.phase === 'complete'
     ) {
       return
     }
 
     const game = activeRoom.game
-    const repairedGame = repairTurnCursor(game)
+    const normalizedGame = resolveTurnFlow(game)
 
-    if (repairedGame !== game) {
+    if (normalizedGame !== game) {
       const roomId = activeRoom.id
-      const repairTimeoutId = window.setTimeout(() => {
+      const normalizeTimeoutId = window.setTimeout(() => {
         commitSyncedMutation((latest) =>
-          updateRoomGame(latest, roomId, (_room, latestGame) => repairTurnCursor(latestGame)),
+          updateRoomGame(latest, roomId, (_room, latestGame) => resolveTurnFlow(latestGame)),
         )
       }, 0)
 
-      return () => window.clearTimeout(repairTimeoutId)
+      return () => window.clearTimeout(normalizeTimeoutId)
     }
 
     const actingPlayer = game.players[game.currentTurnIndex]
 
-    if (!actingPlayer || actingPlayer.status !== 'active') return
+    if (!actingPlayer || !playerNeedsAction(game, actingPlayer)) return
 
     const delay =
       activeRoom.mode === 'test' && actingPlayer.userId !== currentUser.id
@@ -2197,6 +2179,10 @@ function App() {
 
       commitSyncedMutation((latest) =>
         updateRoomGame(latest, roomId, (room, latestGame) => {
+          const normalizedLatestGame = resolveTurnFlow(latestGame)
+
+          if (normalizedLatestGame !== latestGame) return normalizedLatestGame
+
           const latestActingPlayer = latestGame.players[latestGame.currentTurnIndex]
 
           if (
@@ -2205,27 +2191,24 @@ function App() {
             latestGame.pendingAdvanceAt ||
             latestGame.handId !== expectedHandId ||
             latestGame.turnStartedAt !== expectedTurnStartedAt ||
-            latestActingPlayer?.userId !== expectedActorId ||
-            latestActingPlayer.status !== 'active'
+            !latestActingPlayer ||
+            latestActingPlayer.userId !== expectedActorId ||
+            !playerNeedsAction(latestGame, latestActingPlayer)
           ) {
             return latestGame
           }
 
-          const roundAlreadyComplete = isBettingRoundComplete(latestGame) || shouldAutoRunout(latestGame)
-
-          return roundAlreadyComplete
-            ? prepareStreetAdvance(latestGame)
-            : applyGameAction(
-                latestGame,
-                latestActingPlayer.userId,
-                latestGame.currentBet - latestActingPlayer.bet <= 0 ? 'check' : 'fold',
-              )
+          return applyGameAction(
+            latestGame,
+            latestActingPlayer.userId,
+            latestGame.currentBet - latestActingPlayer.bet <= 0 ? 'check' : 'fold',
+          )
         }),
       )
     }, delay)
 
     return () => window.clearTimeout(timeoutId)
-    // The host timeout transaction always re-reads the latest shared room before acting.
+    // Timeout is also transaction-guarded, so stale clocks cannot fold a player after another action lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     activeRoom?.game?.currentTurnIndex,
@@ -2234,61 +2217,10 @@ function App() {
     activeRoom?.game?.pendingAdvanceAt,
     activeRoom?.game?.phase,
     activeRoom?.game?.turnStartedAt,
-    activeRoom?.hostId,
     activeRoom?.id,
     activeRoom?.mode,
     activeRoom?.status,
     currentUser,
-    currentUser?.id,
-  ])
-
-  useEffect(() => {
-    if (
-      !activeRoom?.game ||
-      !currentUser ||
-      activeRoom.hostId !== currentUser.id ||
-      activeRoom.status !== 'playing' ||
-      activeRoom.game.pendingAdvanceAt ||
-      activeRoom.game.phase === 'complete' ||
-      !shouldAutoRunout(activeRoom.game)
-    ) {
-      return
-    }
-
-    const timeoutId = window.setTimeout(() => {
-      const roomId = activeRoom.id
-      const expectedHandId = activeRoom.game!.handId
-      const expectedPhase = activeRoom.game!.phase
-      const expectedCommunityCount = activeRoom.game!.communityCards.length
-
-      commitSyncedMutation((latest) =>
-        updateRoomGame(latest, roomId, (room, latestGame) => {
-          if (
-            room.status !== 'playing' ||
-            latestGame.phase !== expectedPhase ||
-            latestGame.phase === 'complete' ||
-            latestGame.pendingAdvanceAt ||
-            latestGame.handId !== expectedHandId ||
-            latestGame.communityCards.length !== expectedCommunityCount ||
-            !shouldAutoRunout(latestGame)
-          ) {
-            return latestGame
-          }
-
-          return advanceStreet(latestGame)
-        }),
-      )
-    }, 3000)
-
-    return () => window.clearTimeout(timeoutId)
-    // The host progresses all-in runouts from the latest synced game snapshot.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    activeRoom?.game?.communityCards.length,
-    activeRoom?.game?.handId,
-    activeRoom?.game?.phase,
-    activeRoom?.hostId,
-    activeRoom?.status,
     currentUser?.id,
   ])
 
@@ -3429,7 +3361,15 @@ function GameScreen({
     .map((id) => users.find((user) => user.id === id))
     .filter((user): user is User => Boolean(user))
   const game = room.game
-  const actingPlayer = game?.players[game.currentTurnIndex] ?? null
+  const indexedActingPlayer = game?.players[game.currentTurnIndex] ?? null
+  const actingPlayer =
+    game &&
+    indexedActingPlayer &&
+    !game.pendingAdvanceAt &&
+    game.phase !== 'complete' &&
+    playerNeedsAction(game, indexedActingPlayer)
+      ? indexedActingPlayer
+      : null
   const currentGamePlayer = game?.players.find((player) => player.userId === currentUser.id)
   const currentPlayerIndex = game?.players.findIndex((player) => player.userId === currentUser.id) ?? -1
   const isAllInLocked = game ? shouldAutoRunout(game) : false
@@ -3454,6 +3394,7 @@ function GameScreen({
   const normalizedRaiseAmount = Math.min(raiseAmount, maxRaiseAmount)
   const canRaise =
     isMyTurn &&
+    Boolean(game && currentGamePlayer && canPlayerRaise(game, currentGamePlayer)) &&
     normalizedRaiseAmount > 0 &&
     (normalizedRaiseAmount >= minimumRaiseAmount || normalizedRaiseAmount === maxRaiseAmount)
   const championId = tournamentChampionId(room)
@@ -3631,7 +3572,7 @@ function GameScreen({
   }, [])
 
   // isMyTurnに関わらず常に経過時間を計算することで全クライアントのタイマーを同期
-  const turnElapsed = Math.min((now - (game?.turnStartedAt ?? now)) / 1000, TURN_SECONDS)
+  const turnElapsed = Math.min(Math.max((now - (game?.turnStartedAt ?? now)) / 1000, 0), TURN_SECONDS)
 
   const submitRaise = () => {
     if (!currentGamePlayer || !canRaise) return
@@ -3650,6 +3591,7 @@ function GameScreen({
 
   const submitMultiplierRaise = (multiplier: number) => {
     if (!game || !currentGamePlayer || !isMyTurn) return
+    if (!canPlayerRaise(game, currentGamePlayer)) return
 
     const currentStreetTotal = game.players.reduce((total, player) => total + Math.max(0, player.bet), 0)
     const baseBet = isFacingBet ? game.currentBet : game.pot + currentStreetTotal
